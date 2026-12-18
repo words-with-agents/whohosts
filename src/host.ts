@@ -21,6 +21,8 @@ export interface HostPaths {
   readonly worktrees?: string;
   /** The sqlite database that holds the host's threads. */
   readonly stateDb?: string;
+  /** Where the host keeps scratch checkouts. */
+  readonly scratch?: string;
   /** The host's runtime versions, one folder each. */
   readonly runtimeVersions?: string;
   /** Named tool locations, such as an ACP binary the host installs. */
