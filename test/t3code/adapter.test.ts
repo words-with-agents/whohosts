@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { adapters, allHosts } from "../src/adapters.ts";
-import { t3code, t3codeAdapter, t3Paths } from "../src/t3code/index.ts";
+import { adapters, allHosts } from "../../src/adapters.ts";
+import { t3code, t3codeAdapter, t3Paths } from "../../src/t3code/index.ts";
 
 describe("t3code adapter", () => {
   it("is the first adapter", () => {

@@ -1,0 +1,376 @@
+import { cachedColumns } from "./cache.ts";
+
+// The SQL that reads T3 Code's state database (`stateDb`) and the bind parameters it takes
+// (`$since`, `$scanCache`, `$native`, `$github`). Provider ids are T3's own; `providers` maps them
+// to agent host ids.
+
+/** T3's provider ids that are agent hosts under another id. */
+export const providers: Readonly<Record<string, string>> = {
+  claudeAgent: "claude-code",
+  codex: "codex",
+  grok: "grok",
+  copilot: "copilot",
+  opencode: "opencode",
+  cursor: "cursor",
+  gemini: "gemini",
+  pi: "pi",
+  kiro: "kiro",
+};
+
+/** The providers whose sessions the agent keeps in its own files. */
+const NATIVE = ["claudeAgent", "codex", "grok", "copilot", "opencode", "pi"];
+/** T3's provider for Claude Code, whose sessions it keeps after their transcripts are gone. */
+const CLAUDE = "claudeAgent";
+const NATIVE_LIST = NATIVE.map((provider) => `'${provider}'`).join(", ");
+
+const SUBAGENT_PARENT_ID = `(CASE WHEN coalesce(json_extract(t.payload_json, '$.lineage.relationshipToParent'), 'subagent') = 'subagent'
+  THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END)`;
+const THREAD = `json_extract(t.payload_json, '$.modelSelection.model') AS model,
+  coalesce(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+  ${SUBAGENT_PARENT_ID} IS NOT NULL AS subagent`;
+const USAGE = (field: string) => `json_extract(pt.payload_json, '$.turnTokenUsage.${field}')`;
+
+export const nativeId = (alias: string) =>
+  `json_extract(${alias}.payload_json, '$.nativeThreadRef.nativeId')`;
+/** T3's provider column is an instance ID; older records can omit the driver. */
+const providerDriver = (alias: string) =>
+  `coalesce(json_extract(${alias}.payload_json, '$.nativeThreadRef.driver'),
+    json_extract(${alias}.payload_json, '$.driver'), ${alias}.provider)`;
+export const isPiProvider = (alias: string) => `(${providerDriver(alias)} = 'pi')`;
+const CURRENT_PI = `EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads pi
+  WHERE pi.thread_id = t.thread_id AND pi.provider = t.default_provider AND ${isPiProvider("pi")})`;
+const NATIVE_ID = nativeId("pth");
+/** A T3 thread's id as a usage thread: a subagent's is its parent's. */
+const THREAD_ID = `coalesce(${SUBAGENT_PARENT_ID}, t.thread_id)`;
+const CLAUDE_THREAD_ID = `coalesce((SELECT ${nativeId("parent")}
+  FROM orchestration_v2_projection_provider_threads parent
+  WHERE parent.thread_id = ${SUBAGENT_PARENT_ID} AND parent.provider = '${CLAUDE}'
+    AND ${nativeId("parent")} IS NOT NULL
+  ORDER BY json_extract(parent.payload_json, '$.createdAt') DESC, parent.provider_thread_id DESC
+  LIMIT 1), ${NATIVE_ID})`;
+
+/**
+ * The Claude session each T3 thread's runtime last resumed, which can be one no provider thread
+ * names: `id`, with the T3 `thread_id` and the runtime's payload.
+ */
+export const RESUMED_SESSIONS = `SELECT json_extract(resume_cursor_json, '$.resume') AS id, thread_id,
+  runtime_payload_json
+FROM provider_session_runtime
+WHERE provider_name = '${CLAUDE}' AND json_valid(resume_cursor_json)`;
+
+/** How Claude Code names a project's folder under `projects/`: every other character is `-`. */
+const FOLDER = (path: string) =>
+  ["/", ".", "_", " "].reduce((sql, char) => `replace(${sql}, '${char}', '-')`, path);
+
+// The scan cache's rows for the Claude sessions no listed transcript counts (`cache.ts`).
+// The Claude provider threads whose transcript this scan did not list, with their T3 thread's
+// project and lineage. `known` supplies metadata for cache-backed sessions, and `gone_sessions`
+// supplies the sessions SQLite alone fills in. Use the T3 thread's model only for its current provider.
+const CLAUDE_CTES = `cached AS MATERIALIZED (SELECT ${cachedColumns(["s", "sub", "dir", "day", "start", "model", "u", "c", "w", "w1h", "rw", "o", "r", "n", "hour", "a"])}
+FROM json_each($scanCache)),
+claude AS MATERIALIZED (SELECT ${NATIVE_ID} AS id, pth.provider_thread_id, pth.thread_id, pth.provider,
+  ${NATIVE_ID} IN (SELECT s FROM cached WHERE sub = 0) AS has_main_cache,
+  coalesce(json_extract(pth.payload_json, '$.createdAt'), t.created_at) AS created,
+  CASE WHEN t.default_provider = pth.provider
+    THEN json_extract(t.payload_json, '$.modelSelection.model') END AS model,
+  coalesce(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+  ${SUBAGENT_PARENT_ID} IS NOT NULL AS subagent, ${CLAUDE_THREAD_ID} AS usageThreadId
+FROM orchestration_v2_projection_provider_threads pth
+JOIN orchestration_v2_projection_threads t ON t.thread_id = pth.thread_id
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+WHERE pth.provider = '${CLAUDE}' AND ${NATIVE_ID} IS NOT NULL
+  AND ${NATIVE_ID} NOT IN (SELECT value FROM json_each($native))),
+gone_sessions AS (SELECT g.*,
+  row_number() OVER (PARTITION BY id ORDER BY created, provider_thread_id) AS first_row,
+  sum((SELECT count(*) FROM orchestration_v2_projection_turn_items ti
+    WHERE ti.thread_id = g.thread_id AND ti.type = 'compaction'
+      AND ti.provider_thread_id = g.provider_thread_id)) OVER (PARTITION BY id) AS compactions
+FROM claude g WHERE NOT g.has_main_cache),
+known AS MATERIALIZED (SELECT c.id, min(c.cwd) AS cwd, max(c.subagent) AS subagent,
+  min(CASE WHEN c.usageThreadId != c.id THEN c.usageThreadId END) AS parentNativeId,
+  sum((SELECT count(*) FROM orchestration_v2_projection_turn_items ti
+    WHERE ti.thread_id = c.thread_id AND ti.type = 'compaction'
+      AND ti.provider_thread_id = c.provider_thread_id)) AS compactions
+FROM claude c WHERE c.id IN (SELECT s FROM cached) GROUP BY c.id),
+resumed AS MATERIALIZED (SELECT id, min(json_extract(runtime_payload_json, '$.cwd')) AS cwd
+FROM (${RESUMED_SESSIONS} AND json_valid(runtime_payload_json))
+GROUP BY 1),
+folders AS MATERIALIZED (SELECT ${FOLDER("root")} AS dir, min(root) AS cwd
+FROM (SELECT workspace_root AS root FROM projection_projects
+  UNION SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads)
+WHERE root IS NOT NULL GROUP BY 1),
+filled AS (SELECT x.*, k.id IS NOT NULL OR r.id IS NOT NULL AS driven,
+  coalesce(k.cwd, r.cwd, f.cwd) AS cwd,
+  x.sub OR coalesce(k.subagent, 0) AS subagent, k.compactions,
+  coalesce(k.parentNativeId, x.s) AS usageThreadId
+FROM cached x LEFT JOIN known k ON k.id = x.s LEFT JOIN resumed r ON r.id = x.s
+LEFT JOIN folders f ON f.dir = x.dir
+WHERE x.day >= substr($since, 1, 10))`;
+
+// CROSS JOIN keeps the threads as the outer loop, so SQLite filters them by provider first and
+// reaches each one's turns through their index by thread.
+export const usageQuery = `WITH ${CLAUDE_CTES}
+SELECT 'turn' AS kind, pth.provider AS provider,
+  coalesce(pt.completed_at, pt.started_at) AS at, ${THREAD},
+  ${USAGE("inputTokens")} AS input, ${USAGE("cachedInputTokens")} AS cacheRead,
+  ${USAGE("cacheCreationTokens")} AS cacheWrite, ${USAGE("outputTokens")} AS output,
+  ${USAGE("reasoningTokens")} AS reasoning, NULL AS compactions, NULL AS cacheWrite1h,
+  NULL AS cacheRewrite, NULL AS requests, 1 AS driven,
+  pt.started_at AS startedAt, pt.completed_at AS completedAt, pt.status AS status, NULL AS hour,
+  NULL AS active, ${THREAD_ID} AS threadId
+FROM orchestration_v2_projection_threads t
+CROSS JOIN orchestration_v2_projection_provider_turns pt ON pt.thread_id = t.thread_id
+JOIN orchestration_v2_projection_provider_threads pth ON pth.provider_thread_id = pt.provider_thread_id
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND pth.provider NOT IN (${NATIVE_LIST})
+  AND NOT ${isPiProvider("pth")}
+  AND coalesce(pt.completed_at, pt.started_at) >= $since
+UNION ALL
+SELECT 'thread', t.default_provider, t.created_at, ${THREAD},
+  NULL, NULL, NULL, NULL, NULL,
+  (SELECT count(*) FROM orchestration_v2_projection_turn_items ti
+    WHERE ti.thread_id = t.thread_id AND ti.type = 'compaction'
+      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads pi
+        WHERE pi.provider_thread_id = ti.provider_thread_id AND ${isPiProvider("pi")})), NULL, NULL, NULL, 1, NULL, NULL, NULL, NULL, NULL,
+  NULL
+FROM orchestration_v2_projection_threads t
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND t.created_at >= $since AND NOT ${CURRENT_PI}
+UNION ALL
+SELECT CASE WHEN g.has_main_cache THEN 'activity' ELSE 'turn' END,
+  g.provider, coalesce(pt.completed_at, pt.started_at), g.model, g.cwd, g.subagent,
+  ${["inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens"].map((field) => `CASE WHEN NOT g.has_main_cache THEN ${USAGE(field)} END`).join(", ")},
+  NULL, NULL, NULL, NULL, 1, pt.started_at, pt.completed_at, pt.status, NULL, NULL, g.usageThreadId
+FROM claude g
+CROSS JOIN orchestration_v2_projection_provider_turns pt ON pt.provider_thread_id = g.provider_thread_id
+WHERE coalesce(pt.completed_at, pt.started_at) >= $since
+UNION ALL
+SELECT 'thread', g.provider, g.created, g.model, g.cwd, g.subagent, NULL, NULL, NULL, NULL, NULL,
+  g.compactions, NULL, NULL, NULL, 1, NULL, NULL, NULL, NULL, NULL, NULL
+FROM gone_sessions g
+WHERE g.first_row = 1 AND g.created >= $since
+UNION ALL
+SELECT CASE WHEN start THEN 'thread' WHEN hour IS NOT NULL THEN 'hour' ELSE 'cached' END,
+  '${CLAUDE}', day, model, cwd, subagent,
+  u, c, w, o, r, CASE WHEN start AND NOT sub THEN compactions END, w1h, rw, n, driven, NULL, NULL, NULL, hour, a,
+  usageThreadId
+FROM filled`;
+
+const piTurnFile = `coalesce(${nativeId("pt")}, pth.file)`;
+export const PI_REFS = `pi_threads AS MATERIALIZED (
+ SELECT pth.provider_thread_id AS id, pth.thread_id AS app, pth.provider, ${NATIVE_ID} AS file,
+   json_extract(pth.payload_json, '$.createdAt') AS created
+ FROM orchestration_v2_projection_provider_threads pth WHERE ${isPiProvider("pth")}
+), pi_refs AS MATERIALIZED (
+ SELECT pth.id, pth.app, pth.file FROM pi_threads pth
+ WHERE pth.file IS NOT NULL OR NOT EXISTS (
+   SELECT 1 FROM orchestration_v2_projection_provider_turns pt WHERE pt.provider_thread_id = pth.id)
+ UNION
+ SELECT pth.id, pth.app, ${piTurnFile}
+ FROM pi_threads pth CROSS JOIN orchestration_v2_projection_provider_turns pt
+   ON pt.provider_thread_id = pth.id
+)`;
+
+const PI_TURN_USAGE = (field: string) => `CASE
+  WHEN json_type(pt.payload_json, '$.turnTokenUsage') = 'object' THEN ${USAGE(field)}
+  ELSE json_extract(pt.payload_json, '$.tokenUsage.${field}') END`;
+
+export const piSessionsQuery = `WITH ${PI_REFS}, metadata AS MATERIALIZED (
+ SELECT t.thread_id AS app, t.default_provider, t.created_at, ${THREAD}
+ FROM orchestration_v2_projection_threads t
+ LEFT JOIN projection_projects p ON p.project_id = t.project_id
+ WHERE t.thread_id IN (SELECT app FROM pi_threads) OR t.default_provider = 'pi'
+)
+SELECT 'thread' AS kind, m.app AS app, ref.file AS file, m.model, m.cwd, m.subagent,
+  coalesce(pth.created, m.created_at) AS at,
+  (SELECT count(*) FROM orchestration_v2_projection_turn_items ti
+   LEFT JOIN orchestration_v2_projection_provider_turns owner
+     ON owner.provider_turn_id = ti.provider_turn_id AND owner.provider_thread_id = ref.id
+   WHERE ti.thread_id = m.app AND ti.provider_thread_id = ref.id AND ti.type = 'compaction'
+     AND CASE WHEN coalesce(${nativeId("owner")}, ${nativeId("ti")}) IS NOT NULL
+       THEN coalesce(${nativeId("owner")}, ${nativeId("ti")}) = ref.file
+       ELSE (SELECT count(*) FROM pi_refs other WHERE other.id = ref.id) = 1 END) AS compactions,
+  NULL AS startedAt, NULL AS completedAt, NULL AS status, NULL AS input, NULL AS cacheRead,
+  NULL AS cacheWrite, NULL AS output, NULL AS reasoning, $since AS since, ref.id AS providerThread
+FROM metadata m LEFT JOIN pi_refs ref ON ref.app = m.app
+LEFT JOIN pi_threads pth ON pth.id = ref.id
+WHERE ref.id IS NOT NULL OR m.default_provider = 'pi'
+UNION ALL
+SELECT 'turn', pth.app, ${piTurnFile},
+  coalesce(json_extract(pt.payload_json, '$.model'), json_extract(pt.payload_json, '$.modelSelection.model'),
+    CASE WHEN m.default_provider = pth.provider THEN m.model END),
+  m.cwd, m.subagent, coalesce(pt.completed_at, pt.started_at),
+  NULL, pt.started_at, pt.completed_at, pt.status,
+  ${["inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens"].map(PI_TURN_USAGE).join(", ")},
+  NULL, pth.id
+FROM pi_threads pth CROSS JOIN orchestration_v2_projection_provider_turns pt
+  ON pt.provider_thread_id = pth.id
+JOIN metadata m ON m.app = pth.app
+WHERE coalesce(pt.completed_at, pt.started_at) >= $since
+ORDER BY at, app, file`;
+
+/**
+ * The sessions a harness keeps of its own, each with the T3 thread (`app`) it is a provider thread
+ * of: a Claude Code or Codex provider thread by the session id its transcript names (`id`), a Pi
+ * one by the session file T3 records. A T3 thread holds several provider threads after a provider
+ * switch, so it has a row for each. Reads `pi_refs`, so `PI_REFS` comes first in the WITH.
+ */
+export const NATIVE_THREADS = `native_threads AS (
+ SELECT ${providerDriver("pth")} AS provider, ${NATIVE_ID} AS id, pth.thread_id AS app
+ FROM orchestration_v2_projection_provider_threads pth
+ WHERE ${providerDriver("pth")} IN ('${CLAUDE}', 'codex')
+   AND ${NATIVE_ID} IS NOT NULL
+ UNION
+ SELECT 'pi', ref.file, ref.app FROM pi_refs ref WHERE ref.file IS NOT NULL
+)`;
+
+// Each T3 thread's title, for the thread its harness keeps: a native session's by the id
+// `NATIVE_THREADS` gives it, any other by T3's own thread id, as the usage above keys it. Each
+// provider thread of a T3 thread gets the title. The latest thread updated wins where two name the
+// same session.
+export const titlesQuery = `WITH ${PI_REFS}, ${NATIVE_THREADS}
+SELECT n.provider AS provider, n.id AS id, t.title AS title, t.updated_at AS at
+FROM native_threads n
+JOIN orchestration_v2_projection_threads t ON t.thread_id = n.app
+WHERE t.title IS NOT NULL
+UNION ALL
+SELECT t.default_provider, t.thread_id, t.title, t.updated_at
+FROM orchestration_v2_projection_threads t
+WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND t.title IS NOT NULL AND NOT ${CURRENT_PI}
+  AND ${SUBAGENT_PARENT_ID} IS NULL
+ORDER BY at, id`;
+
+const LINEAGE = (field: string) => `json_extract(t.payload_json, '$.lineage.${field}')`;
+const LINEAGE_COLUMNS = `t.thread_id AS thread, t.title AS title, t.updated_at AS at,
+  ${LINEAGE("parentThreadId")} AS opener, ${LINEAGE("relationshipToParent")} AS relation`;
+
+// Each session's T3 thread and the thread that opened it, as T3's lineage says: the sessions
+// `NATIVE_THREADS` names, then the Claude session a runtime last resumed where no provider thread
+// names it. A session a provider thread names comes after one only a runtime resumed, and a thread
+// updated later after an earlier one, so the last row of a session is the one to keep.
+export const lineageQuery = `WITH ${PI_REFS}, ${NATIVE_THREADS}
+SELECT n.provider AS provider, n.id AS id, 1 AS named, ${LINEAGE_COLUMNS}
+FROM native_threads n
+JOIN orchestration_v2_projection_threads t ON t.thread_id = n.app
+UNION ALL
+SELECT '${CLAUDE}', r.id, 0, ${LINEAGE_COLUMNS}
+FROM (${RESUMED_SESSIONS}) r
+JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+WHERE r.id IS NOT NULL
+ORDER BY named, at, id`;
+
+const FIELD = (name: string, path: string) => `json_extract(pr.value, '$.${path}') AS ${name}`;
+
+// Every link of a pull request to a thread; the first link and the latest copy of each; the author
+// most of them name; and the filter that keeps the machine's own, opened before they were linked.
+const LINKS = `WITH links AS MATERIALIZED (SELECT t.thread_id AS thread, t.default_provider AS provider,
+  json_extract(t.payload_json, '$.modelSelection.model') AS model,
+  json_extract(t.payload_json, '$.historyOrigin') AS origin, t.created_at AS started,
+  ${[
+    ["host", "host"],
+    ["repo", "repository"],
+    ["number", "number"],
+    ["source", "source"],
+    ["linked", "linkedAt"],
+    ["state", "snapshot.state"],
+    ["synced", "snapshot.syncedAt"],
+    ["merged", "snapshot.mergedAt"],
+    ["closed", "snapshot.closedAt"],
+    ["author", "snapshot.author.login"],
+  ]
+    .map(([name, path]) => FIELD(name!, path!))
+    .join(",\n  ")}
+FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') pr
+WHERE json_array_length(t.payload_json, '$.pullRequests') > 0),
+first AS (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY linked) AS n FROM links),
+latest AS (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY synced DESC) AS n FROM links),
+me AS (SELECT author FROM latest WHERE n = 1 AND author IS NOT NULL
+  GROUP BY author ORDER BY count(*) DESC LIMIT 1)`;
+const OWN = `f.n = 1 AND f.source IS NOT 'manual'
+  AND (l.author IS NULL OR l.author = (SELECT author FROM me))
+  AND NOT coalesce(l.state IN ('merged', 'closed') AND f.linked > coalesce(l.merged, l.closed), 0)`;
+const LATEST = "l.host IS f.host AND l.repo IS f.repo AND l.number IS f.number AND l.n = 1";
+
+// Prefer the files recorded by the linking run. Without that evidence, only a sole file across
+// the eligible provider threads is safe; the mutable provider-thread payload may name a replacement.
+const PI_PULL_FILE = `(WITH eligible AS (
+  SELECT id FROM pi_threads WHERE app = p.thread AND provider = p.instance
+    AND (p.provider_thread IS NULL OR id = p.provider_thread)
+), historical AS (
+  SELECT ${nativeId("pt")} AS file
+  FROM orchestration_v2_projection_run_attempts attempt
+  JOIN orchestration_v2_projection_provider_turns pt ON pt.run_attempt_id = attempt.attempt_id
+  WHERE attempt.run_id = p.run_id AND pt.provider_thread_id IN (SELECT id FROM eligible)
+)
+SELECT CASE WHEN count(file) = 0 THEN (
+    SELECT CASE WHEN count(DISTINCT file) = 1 THEN max(file) END
+    FROM pi_refs WHERE id IN (SELECT id FROM eligible)
+  ) WHEN count(DISTINCT file) = 1 AND count(file) = count(*) THEN max(file) END
+FROM historical)`;
+
+/**
+ * The pull requests the store counts, one row each. `github` is materialized so SQLite indexes it
+ * once, rather than reading `$github` again for every pull request. GitHub's `createdAt` has whole
+ * seconds, so it is compared with the thread's start by the second.
+ */
+export const pullsQuery = `${LINKS}, ${PI_REFS},
+github AS MATERIALIZED (SELECT json_extract(value, '$.k') AS k, json_extract(value, '$.s') AS s,
+  json_extract(value, '$.c') AS c, json_extract(value, '$.m') AS m,
+  json_extract(value, '$.n') AS commits, json_extract(value, '$.a') AS after,
+  json_extract(value, '$.t') AS checked
+FROM json_each($github)),
+pulls AS (SELECT f.thread, f.provider, f.model, f.origin, f.repo, coalesce(g.c, f.linked) AS opened,
+  f.linked,
+  coalesce(l.state, 'open') AS t3, l.merged AS t3merged, g.s, g.m, g.commits, g.after,
+  g.s IS NOT NULL AND (l.synced IS NULL OR julianday(g.checked) >= julianday(l.synced)) AS newer,
+  max(coalesce(julianday(l.synced), 0), coalesce(julianday(g.checked), 0)) AS seen,
+  (SELECT r.run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = f.thread
+    AND julianday(json_extract(r.payload_json, '$.startedAt')) <= julianday(f.linked)
+    ORDER BY julianday(json_extract(r.payload_json, '$.startedAt')) DESC, r.ordinal DESC
+    LIMIT 1) AS run,
+  EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = f.thread) AS ran
+FROM first f JOIN latest l ON ${LATEST}
+LEFT JOIN github g ON f.host = 'github.com' AND g.k = f.repo || '#' || f.number
+WHERE ${OWN} AND f.linked >= $since
+  AND (g.c IS NULL OR unixepoch(g.c) >= unixepoch(f.started))),
+linking AS (SELECT p.*, r.run_id, r.payload_json AS run_payload,
+  coalesce(r.provider, p.provider) AS instance,
+  json_extract(r.payload_json, '$.providerThreadId') AS provider_thread
+FROM pulls p LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = p.run),
+classified AS (SELECT l.*, CASE WHEN EXISTS (
+  SELECT 1 FROM orchestration_v2_projection_provider_threads pth
+  WHERE pth.thread_id = l.thread AND pth.provider = l.instance AND ${isPiProvider("pth")}
+    AND (l.provider_thread IS NULL OR pth.provider_thread_id = l.provider_thread)
+) THEN 'pi' ELSE l.instance END AS harness_provider FROM linking l)
+SELECT p.harness_provider AS provider,
+  CASE WHEN p.run_id IS NOT NULL THEN json_extract(p.run_payload, '$.modelSelection.model')
+    WHEN p.origin IS NOT NULL THEN (SELECT json_extract(e.payload_json, '$.modelSelection.model')
+      FROM orchestration_events e WHERE e.aggregate_kind = 'thread' AND e.stream_id = p.thread
+        AND e.event_type = 'thread.created' ORDER BY e.sequence LIMIT 1)
+    WHEN NOT p.ran THEN p.model END AS model, p.repo, p.opened,
+  CASE WHEN p.newer THEN p.s ELSE p.t3 END AS state,
+  CASE WHEN p.newer THEN p.m ELSE p.t3merged END AS merged,
+  CASE WHEN p.newer THEN p.s ELSE p.t3 END = 'open' AND julianday('now') - p.seen > 7 AS stale,
+  CASE WHEN p.newer OR p.s = p.t3 THEN p.commits END AS commits,
+  CASE WHEN p.newer OR p.s = p.t3 THEN p.after END AS after,
+  p.linked, CASE WHEN p.harness_provider = 'pi' THEN ${PI_PULL_FILE}
+    WHEN p.harness_provider NOT IN ('claudeAgent', 'codex') THEN p.thread
+    WHEN p.provider_thread IS NOT NULL
+    THEN (SELECT ${nativeId("pth")}
+      FROM orchestration_v2_projection_provider_threads pth
+      WHERE pth.thread_id = p.thread
+        AND pth.provider = p.instance AND pth.provider_thread_id = p.provider_thread)
+    ELSE (SELECT CASE WHEN count(DISTINCT n) = 1 THEN max(n) END FROM (
+      SELECT ${nativeId("pth")} AS n
+      FROM orchestration_v2_projection_provider_threads pth
+      WHERE pth.thread_id = p.thread AND pth.provider = p.instance
+        AND n IS NOT NULL)) END AS native
+FROM classified p`;
+
+/**
+ * The GitHub pull requests the store counts, as `owner/repo`, number, and T3's last state and when
+ * T3 saw it, for `loadsheet usage --github` to ask GitHub about. Binds no parameter.
+ */
+export const pullKeysQuery = `${LINKS}
+SELECT f.repo, f.number, l.state, l.synced FROM first f JOIN latest l ON ${LATEST}
+WHERE ${OWN} AND f.host = 'github.com'`;
