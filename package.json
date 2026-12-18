@@ -1,0 +1,77 @@
+{
+  "name": "whohosts",
+  "version": "0.1.0",
+  "description": "One list of coding-agent hosts: ids, how to detect each, where it keeps its files and hooks, and how it limits processes, with T3 Code as the first adapter.",
+  "keywords": [
+    "agent",
+    "ai-agent",
+    "claude-code",
+    "codex",
+    "cursor",
+    "gemini-cli",
+    "hooks",
+    "host",
+    "t3-code"
+  ],
+  "homepage": "https://github.com/words-with-agents/whohosts#readme",
+  "bugs": "https://github.com/words-with-agents/whohosts/issues",
+  "license": "MIT",
+  "author": "onmax",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/words-with-agents/whohosts.git"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    },
+    "./paths": {
+      "types": "./dist/paths.d.mts",
+      "default": "./dist/paths.mjs"
+    },
+    "./hooks": {
+      "types": "./dist/hooks.d.mts",
+      "default": "./dist/hooks.mjs"
+    },
+    "./adapters": {
+      "types": "./dist/adapters.d.mts",
+      "default": "./dist/adapters.mjs"
+    },
+    "./t3code": {
+      "types": "./dist/t3code.d.mts",
+      "default": "./dist/t3code.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "vp pack",
+    "lint": "vp lint",
+    "fmt": "vp fmt",
+    "typecheck": "tsrs --noEmit",
+    "test": "vp test",
+    "check": "vp check && pnpm typecheck",
+    "ready": "vp fmt && pnpm build && pnpm check && pnpm test",
+    "prepare": "vp config"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "publint": "^0.3.25",
+    "tsrs": "0.20.1-ts7.1.0-beta",
+    "typescript": "^7.0.2",
+    "vite-plus": "^1.4.0"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "packageManager": "pnpm@12.16.1"
+}
