@@ -14,6 +14,7 @@ export const t3codeAdapter: Adapter = {
       worktrees: paths.worktrees,
       scratch: paths.scratch,
       stateDb: paths.state,
+      legacyStateDb: paths.legacyState,
       runtimeVersions: paths.runtimeVersions,
       tools: { "antigravity-acp": paths.antigravityAcp },
     };

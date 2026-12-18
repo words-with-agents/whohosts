@@ -15,6 +15,7 @@ describe("t3code adapter", () => {
       worktrees: "/home/u/.t3/worktrees",
       scratch: "/home/u/.t3/scratch",
       stateDb: "/home/u/.t3/userdata/statev2.sqlite",
+      legacyStateDb: "/home/u/.t3/userdata/state.sqlite",
       runtimeVersions: "/home/u/.t3/runtime/versions",
       tools: { "antigravity-acp": "/home/u/.t3/tools/antigravity-acp" },
     });
@@ -36,6 +37,7 @@ describe("t3code adapter", () => {
       root: "/home/u/.t3",
       userdata: "/home/u/.t3/userdata",
       state: "/home/u/.t3/userdata/statev2.sqlite",
+      legacyState: "/home/u/.t3/userdata/state.sqlite",
       worktrees: "/home/u/.t3/worktrees",
       scratch: "/home/u/.t3/scratch",
       runtimeVersions: "/home/u/.t3/runtime/versions",

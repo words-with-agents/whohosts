@@ -48,7 +48,7 @@ readHookPayload(JSON.parse(stdin)).files; // the files an edit wrote
 
 ### `whohosts/adapters`
 
-The adapters, and the agents plus their wrappers in one list. Each adapter has a `host` and `paths(home)`, which returns a `HostPaths` (`home`, `worktrees`, `stateDb`, `scratch`, `runtimeVersions`, and named `tools`), so a consumer never imports an adapter's own folder.
+The adapters, and the agents plus their wrappers in one list. Each adapter has a `host` and `paths(home)`, which returns a `HostPaths` (`home`, `worktrees`, `stateDb`, `legacyStateDb`, `scratch`, `runtimeVersions`, and named `tools`), so a consumer never imports an adapter's own folder.
 
 An adapter may also have `state`, which reads what only the host's files tell. You pass the readers, so whohosts has no sqlite library: `state.threads(query)` returns `{ path, title, deletedAt, archivedAt }[]` and `state.projectRoots(query)` returns absolute project folders, where `query(sql)` runs one statement on a read-only snapshot of `stateDb` and returns its rows as objects; `state.versions(read)` returns `{ active?, keep }`, where `read(file)` returns the text of a file under `paths(home).home` (or `undefined`) and `keep` lists the versions an update in flight still needs. `threads` throws on a database it doesn't know; catch that and carry on without it.
 

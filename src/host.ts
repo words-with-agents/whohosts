@@ -21,6 +21,8 @@ export interface HostPaths {
   readonly worktrees?: string;
   /** The sqlite database that holds the host's threads. */
   readonly stateDb?: string;
+  /** An older database the host replaced; it may still sit next to `stateDb`. */
+  readonly legacyStateDb?: string;
   /** Where the host keeps scratch checkouts. */
   readonly scratch?: string;
   /** The host's runtime versions, one folder each. */

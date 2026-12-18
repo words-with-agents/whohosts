@@ -6,6 +6,8 @@ export interface T3Paths {
   userdata: string;
   /** The sqlite database that holds threads, their agents and their pull requests. */
   state: string;
+  /** The database T3 Code used before `state`. */
+  legacyState: string;
   /** One folder per project, each holding a thread's worktrees. */
   worktrees: string;
   scratch: string;
@@ -22,6 +24,7 @@ export function t3Paths(home: string): T3Paths {
     root,
     userdata: `${root}/userdata`,
     state: `${root}/userdata/statev2.sqlite`,
+    legacyState: `${root}/userdata/state.sqlite`,
     worktrees: `${root}/worktrees`,
     scratch: `${root}/scratch`,
     runtimeVersions: `${root}/runtime/versions`,
