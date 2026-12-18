@@ -1,0 +1,3 @@
+export { t3code } from "./host.ts";
+export { t3Paths } from "./paths.ts";
+export type { T3Paths } from "./paths.ts";

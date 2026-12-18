@@ -1,0 +1,99 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  detectHookHost,
+  hookFile,
+  hookFormats,
+  HOOK_AGENTS,
+  hookHostOf,
+  projectHookFile,
+  readHookPayload,
+} from "../src/hooks/index.ts";
+
+describe("hook payloads", () => {
+  it("reads Claude Code's edit", () => {
+    expect(
+      readHookPayload({
+        hook_event_name: "PostToolUse",
+        session_id: "s",
+        cwd: "/w",
+        tool_name: "Edit",
+        tool_input: { file_path: "/w/a.ts" },
+      }),
+    ).toEqual({
+      host: "claude-code",
+      event: "post-edit",
+      name: "PostToolUse",
+      sessionId: "s",
+      cwd: "/w",
+      files: ["/w/a.ts"],
+      stopHookActive: false,
+    });
+  });
+
+  it("reads Codex's apply_patch files, not deleted ones", () => {
+    const command =
+      "*** Begin Patch\n*** Add File: a.ts\n*** Update File: b.ts\n*** Delete File: c.ts\n*** End Patch";
+    const read = readHookPayload({
+      hook_event_name: "PostToolUse",
+      session_id: "s",
+      turn_id: "t",
+      tool_name: "apply_patch",
+      tool_input: { command },
+    });
+    expect(read).toMatchObject({ host: "codex", files: ["a.ts", "b.ts"] });
+  });
+
+  it("tells Cursor, Grok and Gemini CLI apart by shape", () => {
+    expect(detectHookHost({ hook_event_name: "afterFileEdit", conversation_id: "c" })).toBe(
+      "cursor",
+    );
+    expect(detectHookHost({ hook_event_name: "Stop", sessionId: "s" })).toBe("grok");
+    expect(detectHookHost({ hook_event_name: "AfterAgent", session_id: "s" })).toBe("gemini-cli");
+    expect(detectHookHost({ hook_event_name: "Stop", session_id: "s" })).toBe("claude-code");
+  });
+
+  it("reads Cursor's stop as a stop only when it completed, and a loop as active", () => {
+    const stop = { hook_event_name: "stop", conversation_id: "c", workspace_roots: ["/w"] };
+    expect(readHookPayload({ ...stop, status: "completed", loop_count: 1 })).toMatchObject({
+      event: "stop",
+      cwd: "/w",
+      stopHookActive: true,
+    });
+    expect(readHookPayload({ ...stop, status: "aborted" }).event).toBe("other");
+  });
+
+  it("takes a host by alias and refuses one with no hooks", () => {
+    expect(hookHostOf("claude")).toBe("claude-code");
+    expect(
+      readHookPayload({ hook_event_name: "SessionStart", session_id: "s" }, "gemini").event,
+    ).toBe("session-start");
+    expect(() => hookHostOf("goose")).toThrow("No hook format");
+  });
+});
+
+describe("hook formats and files", () => {
+  it("has a format and a project file for every hook agent", () => {
+    for (const agent of HOOK_AGENTS) {
+      expect(hookFormats[agent].events.length, agent).toBeGreaterThan(0);
+      expect(projectHookFile[agent], agent).toBeTruthy();
+    }
+    expect(hookFormats.cursor.flat).toBe(true);
+    expect(hookFormats["gemini-cli"].timeoutUnit).toBe("milliseconds");
+  });
+
+  it("finds where each agent keeps user-level hooks", () => {
+    const place = { home: "/home/u", env: { CODEX_HOME: "/x/codex" } };
+    expect(hookFile("claude-code", place)).toEqual({
+      style: "entries",
+      file: "/home/u/.claude/settings.json",
+      format: "json",
+    });
+    expect(hookFile("codex", place)).toEqual({
+      style: "file",
+      file: "/x/codex/hooks.json",
+      format: "json",
+    });
+    expect(hookFile("grok", place)).toEqual({ style: "files", dir: "/home/u/.grok/hooks" });
+    expect(hookFile("cursor", place)).toMatchObject({ style: "entries", seed: { version: 1 } });
+  });
+});
