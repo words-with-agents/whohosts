@@ -1,11 +1,22 @@
 import { describe, expect, it } from "vite-plus/test";
 import { adapters, allHosts } from "../src/adapters.ts";
-import { t3code, t3Paths } from "../src/t3code/index.ts";
+import { t3code, t3codeAdapter, t3Paths } from "../src/t3code/index.ts";
 
 describe("t3code adapter", () => {
   it("is the first adapter", () => {
     expect(adapters.map((adapter) => adapter.host.id)).toEqual(["t3-code"]);
     expect(allHosts.at(-1)).toBe(t3code);
+  });
+
+  it("gives its paths in the shape every adapter gives", () => {
+    expect(adapters[0]).toBe(t3codeAdapter);
+    expect(adapters[0]!.paths("/home/u")).toEqual({
+      home: "/home/u/.t3",
+      worktrees: "/home/u/.t3/worktrees",
+      stateDb: "/home/u/.t3/userdata/statev2.sqlite",
+      runtimeVersions: "/home/u/.t3/runtime/versions",
+      tools: { "antigravity-acp": "/home/u/.t3/tools/antigravity-acp" },
+    });
   });
 
   it("keeps the resource policy jobs run under", () => {

@@ -24,8 +24,8 @@ describe("the adapter stays in its folder", () => {
           .map((line) => `${file.slice(src.length + 1)}: ${line.trim()}`),
       );
     expect(hits).toEqual([
-      'adapters.ts: import { t3code } from "./t3code/index.ts";',
-      "adapters.ts: export const adapters: readonly Adapter[] = [{ host: t3code }];",
+      'adapters.ts: import { t3codeAdapter } from "./t3code/index.ts";',
+      "adapters.ts: export const adapters: readonly Adapter[] = [t3codeAdapter];",
     ]);
   });
 });

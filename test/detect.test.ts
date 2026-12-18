@@ -8,10 +8,10 @@ const agent = (env: Record<string, string>, weak = true) =>
 describe("registry", () => {
   it("lists 15 agents by skills id, each once", () => {
     const ids = hosts.map((host) => host.id);
-    expect(ids).toHaveLength(15);
-    expect(new Set(ids).size).toBe(15);
+    expect(ids).toHaveLength(16);
+    expect(new Set(ids).size).toBe(16);
     expect(hosts.every((host) => host.role === "agent")).toBe(true);
-    expect(allHosts).toHaveLength(16);
+    expect(allHosts).toHaveLength(17);
   });
 
   it("resolves aliases and any case", () => {
@@ -19,6 +19,7 @@ describe("registry", () => {
     expect(normalizeHostId(" Gemini ")).toBe("gemini-cli");
     expect(normalizeHostId("copilot")).toBe("github-copilot");
     expect(normalizeHostId("kiro")).toBe("kiro-cli");
+    expect(normalizeHostId("antigravity")).toBe("antigravity-cli");
     expect(normalizeHostId("t3-code")).toBeUndefined();
     expect(normalizeHostId("t3-code", allHosts)).toBe("t3-code");
     expect(getHost("codex")?.name).toBe("Codex");

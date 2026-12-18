@@ -462,7 +462,8 @@ describe("agent ids", () => {
       agentIdOf("gemini"),
       agentIdOf("copilot"),
       agentIdOf("kiro"),
-    ]).toEqual(["claude-code", "gemini-cli", "github-copilot", "kiro-cli"]);
+      agentIdOf("antigravity"),
+    ]).toEqual(["claude-code", "gemini-cli", "github-copilot", "kiro-cli", "antigravity-cli"]);
     expect(agentIdOf("claude-code")).toBe("claude-code");
     expect(agentIdOf("nope")).toBeUndefined();
   });

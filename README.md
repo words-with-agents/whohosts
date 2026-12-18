@@ -48,11 +48,13 @@ readHookPayload(JSON.parse(stdin)).files; // the files an edit wrote
 
 ### `whohosts/adapters`
 
-The adapters, and the agents plus their wrappers in one list.
+The adapters, and the agents plus their wrappers in one list. Each adapter has a `host` and `paths(home)`, which returns a `HostPaths` (`home`, `worktrees`, `stateDb`, `runtimeVersions`, and named `tools`), so a consumer never imports an adapter's own folder.
 
 ```ts
-import { allHosts } from "whohosts/adapters";
+import { adapters, allHosts } from "whohosts/adapters";
 import { detectHost } from "whohosts";
+
+adapters[0]?.paths("/home/me").tools?.["antigravity-acp"]; // an ACP binary the host installs
 
 detectHost(process.env, { hosts: allHosts }).wrapper?.threadId; // the T3 Code thread, if there is one
 ```
@@ -70,7 +72,7 @@ t3code.resources?.oomScoreAdj; // 800
 
 ## Add an adapter
 
-An adapter is a host that is not one of the agents. Put it in `src/<name>/`, export a `Host` made with `defineHost` (role `wrapper` for an app or terminal manager), and add one line to the list in `src/adapters.ts`. Nothing else in `src` may name it: a test fails if it does.
+An adapter is a host that is not one of the agents. Put it in `src/<name>/`, export an `Adapter`: a `Host` made with `defineHost` (role `wrapper` for an app or terminal manager) and `paths(home)`. Add one line to the list in `src/adapters.ts`. Nothing else in `src` may name it: a test fails if it does.
 
 ## License
 

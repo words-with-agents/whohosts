@@ -13,6 +13,20 @@ export interface Resources {
   readonly guardMarker: string;
 }
 
+/** Where a host keeps its files under a home folder. Every field is optional but `home`. */
+export interface HostPaths {
+  /** The host's own folder. */
+  readonly home: string;
+  /** One folder per project, each holding a thread's worktrees. */
+  readonly worktrees?: string;
+  /** The sqlite database that holds the host's threads. */
+  readonly stateDb?: string;
+  /** The host's runtime versions, one folder each. */
+  readonly runtimeVersions?: string;
+  /** Named tool locations, such as an ACP binary the host installs. */
+  readonly tools?: Readonly<Record<string, string>>;
+}
+
 /** One coding-agent host: a CLI or app that runs a model, or a wrapper that starts those. */
 export interface Host {
   /** The id the `skills` CLI gives the agent; the wrapper's own slug for a wrapper. */
@@ -89,6 +103,14 @@ export const hosts: readonly Host[] = [
     aliases: ["gemini"],
     prefix: ["gemini"],
     strong: ["GEMINI_CLI"],
+    verified: false,
+  }),
+  // Detection env is not known: the id is the `skills` CLI's and the paths table's.
+  defineHost({
+    id: "antigravity-cli",
+    name: "Antigravity CLI",
+    aliases: ["antigravity"],
+    prefix: ["antigravity"],
     verified: false,
   }),
   defineHost({
