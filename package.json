@@ -55,6 +55,7 @@
   },
   "scripts": {
     "build": "vp pack",
+    "prepack": "pnpm build",
     "lint": "vp lint",
     "fmt": "vp fmt",
     "typecheck": "tsrs --noEmit",
