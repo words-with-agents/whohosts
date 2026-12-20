@@ -113,11 +113,12 @@ describe("t3code state", () => {
 
   it("returns only absolute project roots", () => {
     let sql = "";
+    const absolute = ["/code/a", "C:\\code\\b", "d:/code/c", "\\\\server\\share\\d"];
     const roots = state.projectRoots((text) => {
       sql = text;
-      return [{ root: "/code/a" }, { root: "rel" }, { root: null }];
+      return [...absolute, "rel", "C:rel", "\\rel", "\\\\server", null].map((root) => ({ root }));
     });
-    expect(roots).toEqual(["/code/a"]);
+    expect(roots).toEqual(absolute);
     expect(sql).toContain("projection_projects where deleted_at is null");
   });
 

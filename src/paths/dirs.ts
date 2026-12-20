@@ -26,6 +26,9 @@ const unc = /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+(?=[\\/]|$)/u;
 export const isAbsolute = (path: string, windows = false) =>
   path.startsWith("/") || drive.test(path) || (windows && path.startsWith("\\"));
 
+/** A POSIX root, drive path or network share that needs no current drive to resolve. */
+export const isFullyQualified = (path: string) => isAbsolute(path) || unc.test(path);
+
 /**
  * `path` by its spelling alone: repeated `/`, `.` segments and a trailing `/` dropped, and each `..`
  * taking back the segment before it without crossing a drive or Windows network share root.
