@@ -151,6 +151,9 @@ type Sum = Pick<ScanCacheRow, "s" | "sub" | "dir" | "day" | "model"> &
 
 const REWRITE_MINUTES = [5, 60] as const;
 const MINUTE_MS = 60_000;
+// The first ten ISO characters form a UTC day only for four-digit years.
+const FIRST_DAY_MS = Date.parse("0000-01-01");
+const AFTER_LAST_DAY_MS = Date.UTC(10_000, 0, 1);
 /** Claude Code's model for local placeholders that never reached the API; T3 drops them. */
 const SYNTHETIC = "<synthetic>";
 
@@ -165,7 +168,8 @@ const decode = (
   const fields: readonly unknown[] = row;
   const [at, modelIndex, , u, c, w, o, r, key, , , , , w1h, calls] = fields;
   const model = typeof modelIndex === "number" ? models[modelIndex] : undefined;
-  if (typeof at !== "number" || !Number.isFinite(at) || typeof model !== "string") return undefined;
+  if (typeof at !== "number" || typeof model !== "string") return undefined;
+  if (!(at >= FIRST_DAY_MS && at < AFTER_LAST_DAY_MS)) return undefined;
   if (provider === "claude" && model === SYNTHETIC) return undefined;
   return {
     at,

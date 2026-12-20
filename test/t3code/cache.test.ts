@@ -178,8 +178,8 @@ describe("reduceScanCache", () => {
       t: [record("k3", Date.UTC(2026, 10, 22, 0, 30))],
     },
   };
-  const reduce = (version: unknown) =>
-    reduceScanCache(openScanCache(bytesOf(JSON.stringify(cache(files, version)))), {
+  const reduce = (version: unknown, entries: Record<string, unknown> = files) =>
+    reduceScanCache(openScanCache(bytesOf(JSON.stringify(cache(entries, version)))), {
       provider: "claude",
       file: claudeCacheFile,
       gap,
@@ -200,6 +200,20 @@ describe("reduceScanCache", () => {
       ["2026-11-21", 23],
       ["2026-11-22", 0],
     ]);
+  });
+
+  it("skips invalid timestamps without losing the rest of the session", () => {
+    const path = "/home/me/.claude/projects/-app/gone.jsonl";
+    const file = files[path];
+    expect(
+      reduce(18, {
+        [path]: {
+          ...file,
+          r: [record("early", -1e18), ...file.r, record("late", 1e18)],
+          t: [record("bad-tail", Date.UTC(10_000, 0, 1)), ...file.t],
+        },
+      }),
+    ).toEqual(reduce(18));
   });
 
   it("throws on another version", () => {
