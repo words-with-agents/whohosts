@@ -1,4 +1,5 @@
 import type { ThreadRow } from "../adapters.ts";
+import { isFullyQualified } from "../paths/dirs.ts";
 
 type Query = (sql: string) => Record<string, unknown>[];
 
@@ -42,7 +43,7 @@ export function threads(query: Query): ThreadRow[] {
 export function projectRoots(query: Query): string[] {
   return query(
     "select workspace_root as root from projection_projects where deleted_at is null",
-  ).flatMap(({ root }) => (typeof root === "string" && root.startsWith("/") ? [root] : []));
+  ).flatMap(({ root }) => (typeof root === "string" && isFullyQualified(root) ? [root] : []));
 }
 
 const text = (value: unknown): string | undefined =>
