@@ -21,6 +21,30 @@ describe("t3code adapter", () => {
     });
   });
 
+  it("labels each standalone cache row with the requested provider from the first day on", () => {
+    const { standalone } = t3codeAdapter.sessions!.usageCache!;
+    const day = "2026-02-02";
+    const since = Date.parse(day);
+    const rows = [
+      { s: "old", sub: 0, day: "2026-02-01" },
+      { s: "t", sub: 0, day, start: 1 },
+      { s: "t", sub: 0, day, hour: 0, n: 2 },
+      { s: "t", sub: 0, day, model: "sample", u: 12 },
+    ];
+    const claude = standalone(rows, since, "claude-code");
+    expect(standalone(rows, since, "codex").map((row) => row.provider)).toEqual([
+      "codex",
+      "codex",
+      "codex",
+    ]);
+    expect(standalone(rows, since, "unknown")[0]?.provider).toBe("unknown");
+    expect(claude).toMatchObject([
+      { kind: "thread", provider: "claudeAgent", threadId: "t" },
+      { kind: "hour", provider: "claudeAgent", hour: 0, requests: 2 },
+      { kind: "cached", provider: "claudeAgent", input: 12 },
+    ]);
+  });
+
   it("keeps the resource policy jobs run under", () => {
     expect(t3code.role).toBe("wrapper");
     expect(t3code.resources).toEqual({

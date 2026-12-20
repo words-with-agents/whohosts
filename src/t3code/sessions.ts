@@ -43,8 +43,7 @@ export const sessions: HostSessions = {
     open: openScanCache,
     reduce: (opened, { agent, ...options }) =>
       reduceScanCache(opened as OpenedScanCache, { ...options, provider: cacheProviders[agent]! }),
-    standalone: (rows, sinceMs, agent) =>
-      standaloneCacheRows(rows, sinceMs).map((row) => ({ ...row, provider: providerOf(agent) })),
+    standalone: (rows, sinceMs, agent) => standaloneCacheRows(rows, sinceMs, providerOf(agent)),
     columns: (fields) => cachedColumns(fields as (keyof ScanCacheRow)[]),
   },
   wrappers: [/^\[T3 Code: the agent in /u, /^Delegated task \(/u],
