@@ -10,6 +10,25 @@ import {
 } from "../src/hooks/index.ts";
 
 describe("hook payloads", () => {
+  it("recognizes Claude Code's SessionStart even when it includes the model", () => {
+    const start = {
+      hook_event_name: "SessionStart",
+      session_id: "s",
+      source: "resume",
+      model: "claude-opus-5",
+      transcript_path: "/home/me/.claude/projects/-app/s.jsonl",
+    };
+    expect(readHookPayload(start)).toMatchObject({ host: "claude-code", event: "session-start" });
+    expect(
+      detectHookHost({ ...start, transcript_path: "C:\\custom\\projects\\app\\s.jsonl" }),
+    ).toBe("claude-code");
+    const codex = { ...start, model: "gpt-6.2-sol" };
+    expect(detectHookHost({ ...codex, transcript_path: null })).toBe("codex");
+    expect(
+      detectHookHost({ ...codex, transcript_path: "/home/me/.codex/sessions/rollout-s.jsonl" }),
+    ).toBe("codex");
+  });
+
   it("reads Claude Code's edit", () => {
     expect(
       readHookPayload({
