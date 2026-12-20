@@ -74,6 +74,7 @@ export const cachedColumns = (fields: readonly (keyof ScanCacheRow)[]) =>
 export const standaloneCacheRows = (
   value: unknown,
   sinceMs: number,
+  provider: string,
 ): Record<string, string | number | null>[] => {
   if (!Array.isArray(value)) return [];
   const since = new Date(sinceMs).toISOString().slice(0, 10);
@@ -95,6 +96,7 @@ export const standaloneCacheRows = (
       requests: row.n ?? null,
       active: row.a ?? null,
       threadId: row.s,
+      provider,
     }));
 };
 
