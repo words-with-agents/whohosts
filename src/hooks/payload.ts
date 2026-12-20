@@ -67,6 +67,13 @@ export function detectHookHost(payload: Record<string, unknown>): HookFormatId {
   if (cursorEvents.has(name) || "conversation_id" in payload) return "cursor";
   if ("sessionId" in payload || "hookEventName" in payload) return "grok";
   if (geminiEvents.has(name)) return "gemini-cli";
+  // Both send a model on SessionStart. Claude Code files its transcript under projects/<folder>.
+  if (
+    name === "SessionStart" &&
+    /[/\\]projects[/\\][^/\\]+[/\\][^/\\]+\.jsonl$/.test(str(payload, "transcript_path") ?? "")
+  ) {
+    return "claude-code";
+  }
   if (
     "turn_id" in payload ||
     payload.transcript_path === null ||
