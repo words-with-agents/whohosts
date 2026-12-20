@@ -206,6 +206,35 @@ describe("reduceScanCache", () => {
     ]);
   });
 
+  it("adds every daily counter across the records and tail", () => {
+    const at = Date.UTC(2026, 10, 21, 9);
+    const entries = {
+      "/home/me/.claude/projects/-app/gone.jsonl": {
+        p: "claude",
+        r: [[at, 0, 0, 3, 5, 7, 11, 3, null, null, 0, null, null, 1, 2]],
+        t: [[at + 300_000, 0, 0, 13, 17, 19, 23, 7, "end", null, 0, null, null, 5, 3]],
+      },
+    };
+    const rows = reduceScanCache(openScanCache(bytesOf(JSON.stringify(cache(entries)))), {
+      provider: "claude",
+      file: claudeCacheFile,
+      gap,
+      native: new Set(),
+      rewrites: true,
+    });
+    expect(rows.find((row) => row.model)).toMatchObject({
+      u: 16,
+      c: 22,
+      w: 26,
+      w1h: 6,
+      rw: 14,
+      o: 34,
+      r: 10,
+      n: 5,
+      a: 300,
+    });
+  });
+
   it.each(["r", "t"])("drops copies even when only a listed file's %s has keys", (field) => {
     const listed = { p: "claude", r: [record(null)], t: [], [field]: [record("k2")] };
     const rows = reduce(

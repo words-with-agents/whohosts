@@ -355,7 +355,15 @@ const sumRows = (
       models.set(record.model, sum);
       sums.push(sum);
     }
-    for (const counter of COUNTERS) sum[counter] += record[counter];
+    sum.u += record.u;
+    sum.c += record.c;
+    sum.w += record.w;
+    sum.w1h += record.w1h;
+    sum.rw += record.rw;
+    sum.o += record.o;
+    sum.r += record.r;
+    sum.n += record.n;
+    sum.a += record.a;
     if (options.hours && record.n > 0) {
       const hour = Math.floor((time - dayNumber * DAY_MS) / HOUR_MS);
       const existing = place.hours.get(dayNumber * 24 + hour);
@@ -366,7 +374,6 @@ const sumRows = (
         hours.push(row);
       }
     }
-    sum.a += record.a;
   }
   const rows: ScanCacheRow[] = [...sums, ...hours];
   for (const { file, at } of starts) {
