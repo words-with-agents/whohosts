@@ -186,9 +186,12 @@ function editedFile(
 /** Files an `apply_patch` envelope adds, updates or moves to. Deleted files have nothing left to read. */
 function patchedFiles(patch: string): string[] {
   const files = new Set<string>();
-  for (const line of patch.split(/\r?\n/)) {
-    const match = /^\*\*\* (?:Add File|Update File|Move to): (.+)$/.exec(line);
-    if (match?.[1]) files.add(match[1].trim());
+  const headers =
+    /^\*\*\* (Add File|Update File|Delete File): (.+)(?:\r?\n\*\*\* Move to: (.+))?/gm;
+  for (const [, action, path, destination] of patch.matchAll(headers)) {
+    const source = path!.trim();
+    if (destination || action === "Delete File") files.delete(source);
+    if (action !== "Delete File") files.add(destination?.trim() ?? source);
   }
   return [...files];
 }
