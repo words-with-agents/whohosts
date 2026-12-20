@@ -43,6 +43,31 @@ describe("hook payloads", () => {
     expect(read).toMatchObject({ host: "codex", files: ["a.ts", "b.ts"] });
   });
 
+  it("reports only the paths left after Codex moves a file", () => {
+    const command = [
+      "*** Begin Patch",
+      "*** Add File: temp.ts",
+      "+temp",
+      "*** Update File: old.ts",
+      "*** Move to: new.ts",
+      "@@",
+      "-before",
+      "+after",
+      "*** Delete File: temp.ts",
+      "*** Update File: other.ts",
+      "@@",
+      "-one",
+      "+two",
+      "*** End Patch",
+    ].join("\r\n");
+    const read = readHookPayload({
+      hook_event_name: "PostToolUse",
+      tool_name: "apply_patch",
+      tool_input: { command },
+    });
+    expect(read).toMatchObject({ event: "post-edit", files: ["new.ts", "other.ts"] });
+  });
+
   it("tells Cursor, Grok and Gemini CLI apart by shape", () => {
     expect(detectHookHost({ hook_event_name: "afterFileEdit", conversation_id: "c" })).toBe(
       "cursor",
