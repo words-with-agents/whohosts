@@ -178,12 +178,16 @@ describe("reduceScanCache", () => {
       t: [record("k3", Date.UTC(2026, 10, 22, 0, 30))],
     },
   };
-  const reduce = (version: unknown, entries: Record<string, unknown> = files) =>
+  const reduce = (
+    version: unknown,
+    entries: Record<string, unknown> = files,
+    native = new Set<string>(),
+  ) =>
     reduceScanCache(openScanCache(bytesOf(JSON.stringify(cache(entries, version)))), {
       provider: "claude",
       file: claudeCacheFile,
       gap,
-      native: new Set(),
+      native,
       hours: true,
     });
 
@@ -199,6 +203,22 @@ describe("reduceScanCache", () => {
       ["2026-11-21", 9],
       ["2026-11-21", 23],
       ["2026-11-22", 0],
+    ]);
+  });
+
+  it.each(["r", "t"])("drops copies even when only a listed file's %s has keys", (field) => {
+    const listed = { p: "claude", r: [record(null)], t: [], [field]: [record("k2")] };
+    const rows = reduce(
+      18,
+      {
+        ...files,
+        "/home/me/.claude/projects/-app/listed.jsonl": listed,
+      },
+      new Set(["listed"]),
+    );
+    expect(rows.filter((row) => row.model).map(({ day, n }) => [day, n])).toEqual([
+      ["2026-11-21", 1],
+      ["2026-11-22", 1],
     ]);
   });
 

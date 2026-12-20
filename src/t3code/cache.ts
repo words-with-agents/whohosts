@@ -402,8 +402,8 @@ export const reduceScanCache = (
     const file = options.file(entry.path);
     if (!file) continue;
     if (options.native.has(file.id)) {
-      if (entry.r) listed.push(entry.r);
-      if (entry.t) listed.push(entry.t);
+      if (entry.r && entry.r.from < entry.r.to) listed.push(entry.r);
+      if (entry.t && entry.t.from < entry.t.to) listed.push(entry.t);
       continue;
     }
     const records = fileRecords(bytes, [entry.r, entry.t], file, models, options);
@@ -411,7 +411,7 @@ export const reduceScanCache = (
   }
 
   const { held, kept, starts } = countOnce(gone, options);
-  if (held.size > 0) {
+  if (held.size > 0 && listed.length > 0) {
     const wanted = new Set<number>();
     for (const key of held.keys()) wanted.add(keyHash(key));
     const drop = (key: string) => held.delete(key);
