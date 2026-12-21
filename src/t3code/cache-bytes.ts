@@ -61,7 +61,11 @@ const fail = (): never => {
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export const skipSpace = (bytes: Uint8Array, at: number) => {
-  while (SPACE[bytes[at]!]) at += 1;
+  let code = bytes[at];
+  while (code !== undefined && code <= 0x20 && SPACE[code]) {
+    at += 1;
+    code = bytes[at];
+  }
   return at;
 };
 
@@ -72,17 +76,32 @@ const hex = (byte: number) => digit(byte) || ((byte | 0x20) >= 0x61 && (byte | 0
  * Where the string that opens at `at` closes; throws on invalid escapes or raw control bytes.
  */
 const stringEnd = (bytes: Uint8Array, at: number) => {
-  for (let index = at + 1; index < bytes.length; index += 1) {
+  const len = bytes.length;
+  for (let index = at + 1; index < len; index += 1) {
     const code = bytes[index]!;
+    if (code > QUOTE && code !== BACKSLASH) continue;
     if (code === QUOTE) return index;
     if (code === BACKSLASH) {
-      const escape = bytes[++index] ?? 0;
+      index += 1;
+      if (index >= len) fail();
+      const escape = bytes[index]!;
       if (escape === 0x75) {
-        for (let offset = 0; offset < 4; offset += 1) {
-          if (!hex(bytes[++index]!)) fail();
+        if (index + 4 >= len) fail();
+        if (
+          !hex(bytes[index + 1]!) ||
+          !hex(bytes[index + 2]!) ||
+          !hex(bytes[index + 3]!) ||
+          !hex(bytes[index + 4]!)
+        ) {
+          fail();
         }
-      } else if (ESCAPES[escape] === -1) fail();
-    } else if (code < 0x20) fail();
+        index += 4;
+      } else if (ESCAPES[escape] === -1) {
+        fail();
+      }
+    } else if (code < 0x20) {
+      fail();
+    }
   }
   return fail();
 };
@@ -98,7 +117,7 @@ const stringAt = (bytes: Uint8Array, at: number, close: number): string => {
 };
 
 // FNV-1a over a key's UTF-8 bytes, kept to 30 bits: a small integer a Set holds without boxing.
-const FNV_OFFSET = 0x811c9dc5;
+const FNV_OFFSET = 0x811c9dc5 | 0;
 const FNV_PRIME = 0x01000193;
 const HASH_MASK = 0x3fffffff;
 const ESCAPED = -1;
@@ -152,8 +171,12 @@ for (const [letter, byte] of [
 
 /** The keys an index pass found so far. */
 class KeyList implements Keys {
-  slots = new Int32Array(3 * 4096);
+  slots: Int32Array;
   count = 0;
+
+  constructor(initialCapacity = 4096) {
+    this.slots = new Int32Array(3 * initialCapacity);
+  }
 
   /**
    * Records the key string that opens at `at`, and returns where it closes. The hash is of the
@@ -162,35 +185,60 @@ class KeyList implements Keys {
    */
   add(bytes: Uint8Array, at: number): number {
     let hash = FNV_OFFSET;
-    let unhashed = false;
-    let close = at + 1;
-    for (; ; close += 1) {
-      let code = bytes[close];
-      if (code === QUOTE) break;
-      if (code === undefined || code < 0x20) return fail();
+    const len = bytes.length;
+    for (let close = at + 1; close < len; close += 1) {
+      const code = bytes[close]!;
+      if (code > QUOTE && code !== BACKSLASH) {
+        hash = Math.imul(hash ^ code, FNV_PRIME);
+        continue;
+      }
+      if (code === QUOTE) {
+        this.push(hash & HASH_MASK, at, close);
+        return close;
+      }
+      if (code === BACKSLASH) return this.addEscaped(bytes, at, close, hash);
+      if (code < 0x20) return fail();
+      hash = Math.imul(hash ^ code, FNV_PRIME);
+    }
+    return fail();
+  }
+
+  private addEscaped(bytes: Uint8Array, at: number, close: number, hash: number): number {
+    const len = bytes.length;
+    for (; close < len; close += 1) {
+      let code = bytes[close]!;
+      if (code === QUOTE) {
+        this.push(hash & HASH_MASK, at, close);
+        return close;
+      }
+      if (code < 0x20) return fail();
       if (code === BACKSLASH) {
         close += 1;
-        code = ESCAPES[bytes[close] ?? 0]!;
+        if (close >= len) return fail();
+        code = ESCAPES[bytes[close]!]!;
         if (code === -1) {
-          unhashed = true;
           close = stringEnd(bytes, at);
-          break;
+          this.push(ESCAPED, at, close);
+          return close;
         }
       }
       hash = Math.imul(hash ^ code, FNV_PRIME);
     }
-    hash = unhashed ? ESCAPED : hash & HASH_MASK;
-    if (3 * this.count + 3 > this.slots.length) {
-      const grown = new Int32Array(this.slots.length * 2);
-      grown.set(this.slots);
-      this.slots = grown;
-    }
+    return fail();
+  }
+
+  private push(hash: number, at: number, close: number) {
     const slot = 3 * this.count;
-    this.slots[slot] = hash;
-    this.slots[slot + 1] = at;
-    this.slots[slot + 2] = close;
+    let slots = this.slots;
+    if (slot + 3 > slots.length) {
+      slots = new Int32Array(slots.length * 2);
+      slots.set(this.slots);
+      this.slots = slots;
+    }
+    slots[slot] = hash;
+    slots[slot + 1] = at;
+    slots[slot + 2] = close;
     this.count += 1;
-    return close;
   }
 }
 
@@ -200,53 +248,221 @@ const MAX_DEPTH = 256;
 /** The record index that holds its dedupe key. */
 const KEY_INDEX = 8;
 
+const numberFractionOrExp = (bytes: Uint8Array, at: number): number => {
+  if (bytes[at] === 0x2e) {
+    at += 1;
+    let c = bytes[at]!;
+    if (!(c >= 0x30 && c <= 0x39)) fail();
+    do {
+      at += 1;
+      c = bytes[at]!;
+    } while (c >= 0x30 && c <= 0x39);
+  }
+  const e = bytes[at];
+  if (e === 0x65 || e === 0x45) {
+    at += 1;
+    let c = bytes[at]!;
+    if (c === 0x2b || c === 0x2d) {
+      at += 1;
+      c = bytes[at]!;
+    }
+    if (!(c >= 0x30 && c <= 0x39)) fail();
+    do {
+      at += 1;
+      c = bytes[at]!;
+    } while (c >= 0x30 && c <= 0x39);
+  }
+  return at;
+};
+
 /**
- * Where the array or object that opens at `at` ends. With `keys`, the value is an array of
- * records and the string at each record's index 8 goes to `keys`.
+ * Scans an `r` or `t` record array in one flat pass, recording each record's index-8 string key
+ * without recursing into `nestedEnd` or `valueEnd` for the common flat tuple fields.
  */
-const nestedEnd = (bytes: Uint8Array, at: number, depth: number, keys?: KeyList): number => {
+const scanRecordsArray = (bytes: Uint8Array, at: number, keys: KeyList): number => {
+  const len = bytes.length;
+  at += 1;
+  if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
+  if (at >= len) fail();
+  let outer = bytes[at]!;
+  if (outer === CLOSE_ARRAY) return at + 1;
+  for (;;) {
+    if (outer === OPEN_ARRAY) {
+      at += 1;
+      if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
+      if (at >= len) fail();
+      let code = bytes[at]!;
+      if (code === CLOSE_ARRAY) {
+        at += 1;
+      } else {
+        for (let field = 0; ;) {
+          if (code <= 0x20 && SPACE[code]) {
+            at = skipSpace(bytes, at + 1);
+            if (at >= len) fail();
+            code = bytes[at]!;
+          }
+          if (code >= 0x31 && code <= 0x39) {
+            at += 1;
+            let c = -1;
+            while (at < len) {
+              c = bytes[at]!;
+              if (c < 0x30 || c > 0x39) break;
+              at += 1;
+            }
+            if (at >= len) fail();
+            if (c === COMMA) {
+              at += 1;
+              if (at >= len) fail();
+              field += 1;
+              code = bytes[at]!;
+              continue;
+            }
+            if (c === CLOSE_ARRAY) {
+              at += 1;
+              break;
+            }
+            if (c === 0x2e || c === 0x65 || c === 0x45) {
+              at = numberFractionOrExp(bytes, at);
+            }
+          } else if (code === 0x30) {
+            at += 1;
+            if (at >= len) fail();
+            const c = bytes[at]!;
+            if (c === COMMA) {
+              at += 1;
+              if (at >= len) fail();
+              field += 1;
+              code = bytes[at]!;
+              continue;
+            }
+            if (c === CLOSE_ARRAY) {
+              at += 1;
+              break;
+            }
+            if (c === 0x2e || c === 0x65 || c === 0x45) {
+              at = numberFractionOrExp(bytes, at);
+            }
+          } else if (code === QUOTE) {
+            at = field === KEY_INDEX ? keys.add(bytes, at) + 1 : stringEnd(bytes, at) + 1;
+          } else if (code === 0x6e) {
+            if (
+              at + 3 >= len ||
+              bytes[at + 1] !== 0x75 ||
+              bytes[at + 2] !== 0x6c ||
+              bytes[at + 3] !== 0x6c
+            ) {
+              fail();
+            }
+            at += 4;
+          } else {
+            at = valueEnd(bytes, at, 2);
+          }
+          if (at >= len) fail();
+          let sep = bytes[at]!;
+          if (sep === COMMA) {
+            at += 1;
+            if (at >= len) fail();
+            field += 1;
+            code = bytes[at]!;
+            continue;
+          }
+          if (sep === CLOSE_ARRAY) {
+            at += 1;
+            break;
+          }
+          if (sep <= 0x20 && SPACE[sep]) {
+            at = skipSpace(bytes, at + 1);
+            if (at >= len) fail();
+            sep = bytes[at]!;
+            if (sep === COMMA) {
+              at += 1;
+              if (at >= len) fail();
+              field += 1;
+              code = bytes[at]!;
+              continue;
+            }
+            if (sep === CLOSE_ARRAY) {
+              at += 1;
+              break;
+            }
+          }
+          fail();
+        }
+      }
+    } else {
+      at = valueEnd(bytes, at, 1);
+    }
+    if (at >= len) fail();
+    outer = bytes[at]!;
+    if (outer === COMMA) {
+      at += 1;
+      if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
+      if (at >= len) fail();
+      outer = bytes[at]!;
+      continue;
+    }
+    if (outer === CLOSE_ARRAY) return at + 1;
+    if (outer <= 0x20 && SPACE[outer]) {
+      at = skipSpace(bytes, at + 1);
+      if (at >= len) fail();
+      outer = bytes[at]!;
+      if (outer === COMMA) {
+        at += 1;
+        if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
+        if (at >= len) fail();
+        outer = bytes[at]!;
+        continue;
+      }
+      if (outer === CLOSE_ARRAY) return at + 1;
+    }
+    fail();
+  }
+};
+
+/** Where the array or object that opens at `at` ends. */
+const nestedEnd = (bytes: Uint8Array, at: number, depth: number): number => {
   if (depth === MAX_DEPTH) fail();
   const object = bytes[at] === OPEN_OBJECT;
   const close = object ? CLOSE_OBJECT : CLOSE_ARRAY;
-  at = skipSpace(bytes, at + 1);
+  at += 1;
+  if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
   if (bytes[at] === close) return at + 1;
-  for (let field = 0; ; field += 1) {
+  for (;;) {
     if (object) {
       if (bytes[at] !== QUOTE) fail();
-      at = skipSpace(bytes, stringEnd(bytes, at) + 1);
+      at = stringEnd(bytes, at) + 1;
+      if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
       if (bytes[at] !== COLON) fail();
-      at = skipSpace(bytes, at + 1);
+      at += 1;
+      if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
     }
-    const code = bytes[at];
-    const end =
-      keys && depth === 0 && code === OPEN_ARRAY
-        ? nestedEnd(bytes, at, 1, keys)
-        : keys && depth === 1 && field === KEY_INDEX && code === QUOTE
-          ? keys.add(bytes, at) + 1
-          : valueEnd(bytes, at, depth + 1);
-    at = skipSpace(bytes, end);
-    if (bytes[at] === close) return at + 1;
-    if (bytes[at] !== COMMA) fail();
-    at = skipSpace(bytes, at + 1);
+    at = valueEnd(bytes, at, depth + 1);
+    let sep = bytes[at]!;
+    if (sep <= 0x20) {
+      at = skipSpace(bytes, at);
+      sep = bytes[at]!;
+    }
+    if (sep === close) return at + 1;
+    if (sep !== COMMA) fail();
+    at += 1;
+    if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
   }
 };
 
 const numberEnd = (bytes: Uint8Array, at: number): number => {
   if (bytes[at] === 0x2d) at += 1;
-  if (!digit(bytes[at]!)) fail();
-  if (bytes[at++] !== 0x30) while (digit(bytes[at]!)) at += 1;
-  if (bytes[at] === 0x2e) {
-    if (!digit(bytes[++at]!)) fail();
-    do at += 1;
-    while (digit(bytes[at]!));
+  const first = bytes[at]!;
+  if (!(first >= 0x30 && first <= 0x39)) fail();
+  at += 1;
+  if (first !== 0x30) {
+    let c = bytes[at]!;
+    while (c >= 0x30 && c <= 0x39) {
+      at += 1;
+      c = bytes[at]!;
+    }
   }
-  if (bytes[at] === 0x65 || bytes[at] === 0x45) {
-    at += 1;
-    if (bytes[at] === 0x2b || bytes[at] === 0x2d) at += 1;
-    if (!digit(bytes[at]!)) fail();
-    do at += 1;
-    while (digit(bytes[at]!));
-  }
+  const next = bytes[at];
+  if (next === 0x2e || next === 0x65 || next === 0x45) return numberFractionOrExp(bytes, at);
   return at;
 };
 
@@ -254,15 +470,29 @@ const numberEnd = (bytes: Uint8Array, at: number): number => {
 export const valueEnd = (bytes: Uint8Array, at: number, depth = 0): number => {
   const code = bytes[at]!;
   if (code === QUOTE) return stringEnd(bytes, at) + 1;
+  if (code >= 0x30 && code <= 0x39) return numberEnd(bytes, at);
   if (code === OPEN_ARRAY || code === OPEN_OBJECT) return nestedEnd(bytes, at, depth);
-  if (digit(code) || code === 0x2d) return numberEnd(bytes, at);
-  const literal =
-    code === 0x6e ? "null" : code === 0x74 ? "true" : code === 0x66 ? "false" : undefined;
-  if (!literal) return fail();
-  for (let offset = 1; offset < literal.length; offset += 1) {
-    if (bytes[at + offset] !== literal.charCodeAt(offset)) fail();
+  if (code === 0x2d) return numberEnd(bytes, at);
+  if (code === 0x6e) {
+    if (bytes[at + 1] !== 0x75 || bytes[at + 2] !== 0x6c || bytes[at + 3] !== 0x6c) fail();
+    return at + 4;
   }
-  return at + literal.length;
+  if (code === 0x74) {
+    if (bytes[at + 1] !== 0x72 || bytes[at + 2] !== 0x75 || bytes[at + 3] !== 0x65) fail();
+    return at + 4;
+  }
+  if (code === 0x66) {
+    if (
+      bytes[at + 1] !== 0x61 ||
+      bytes[at + 2] !== 0x6c ||
+      bytes[at + 3] !== 0x73 ||
+      bytes[at + 4] !== 0x65
+    ) {
+      fail();
+    }
+    return at + 5;
+  }
+  return fail();
 };
 
 /**
@@ -274,18 +504,24 @@ const members = (
   at: number,
   member: (key: string, value: number) => number,
 ): number => {
-  at = skipSpace(bytes, at + 1);
+  at += 1;
+  if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
   if (bytes[at] === CLOSE_OBJECT) return at + 1;
   for (;;) {
     if (bytes[at] !== QUOTE) fail();
     const close = stringEnd(bytes, at);
     const key = stringAt(bytes, at, close);
-    at = skipSpace(bytes, close + 1);
+    at = close + 1;
+    if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
     if (bytes[at] !== COLON) fail();
-    at = skipSpace(bytes, member(key, skipSpace(bytes, at + 1)));
+    at += 1;
+    if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
+    at = member(key, at);
+    if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
     if (bytes[at] === CLOSE_OBJECT) return at + 1;
     if (bytes[at] !== COMMA) fail();
-    at = skipSpace(bytes, at + 1);
+    at += 1;
+    if (bytes[at]! <= 0x20) at = skipSpace(bytes, at);
   }
 };
 
@@ -294,7 +530,7 @@ const parseAt = (bytes: Uint8Array, start: number, end: number): unknown =>
 
 const readRecords = (bytes: Uint8Array, at: number, keys: KeyList): Records => {
   const from = keys.count;
-  const end = nestedEnd(bytes, at, 0, keys);
+  const end = scanRecordsArray(bytes, at, keys);
   return { start: at, end, from, to: keys.count };
 };
 
@@ -350,7 +586,7 @@ export const indexScanCache = (bytes: Uint8Array): CacheIndex => {
   let version: unknown;
   let models: unknown;
   let entries: CacheEntry[] | undefined;
-  const keys = new KeyList();
+  const keys = new KeyList(Math.max(4096, bytes.length >> 7));
   let at = skipSpace(bytes, 0);
   if (bytes[at] !== OPEN_OBJECT) fail();
   at = members(bytes, at, (key, value) => {
