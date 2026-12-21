@@ -107,14 +107,18 @@ const parsers: Record<HookFormatId, (payload: Record<string, unknown>) => Parts>
       stop: "AfterAgent",
     }),
   grok: (payload) => {
-    const name = str(payload, "hook_event_name") ?? "";
-    const input = isRecord(payload.toolInput) ? payload.toolInput : {};
-    const files = editedFile(grokEditTools, str(payload, "toolName"), input, [
-      "file_path",
-      "filePath",
-      "path",
-      "target_file",
-    ]);
+    const name = str(payload, "hook_event_name") ?? str(payload, "hookEventName") ?? "";
+    const input = isRecord(payload.toolInput)
+      ? payload.toolInput
+      : isRecord(payload.tool_input)
+        ? payload.tool_input
+        : {};
+    const files = editedFile(
+      grokEditTools,
+      str(payload, "toolName") ?? str(payload, "tool_name"),
+      input,
+      ["file_path", "filePath", "path", "target_file"],
+    );
     return {
       event: name === "PostToolUse" && files.length ? "post-edit" : kindOf(name, "Stop"),
       name,
