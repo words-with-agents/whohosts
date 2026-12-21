@@ -96,6 +96,48 @@ describe("hook payloads", () => {
     expect(detectHookHost({ hook_event_name: "Stop", session_id: "s" })).toBe("claude-code");
   });
 
+  it("reads Grok hook payloads whether fields use camelCase or snake_case", () => {
+    expect(
+      readHookPayload({
+        hookEventName: "PostToolUse",
+        sessionId: "s1",
+        workspaceRoot: "/w",
+        toolName: "edit_file",
+        toolInput: { filePath: "/w/a.ts" },
+      }),
+    ).toEqual({
+      host: "grok",
+      event: "post-edit",
+      name: "PostToolUse",
+      sessionId: "s1",
+      cwd: "/w",
+      files: ["/w/a.ts"],
+      stopHookActive: false,
+    });
+    expect(
+      readHookPayload({
+        hook_event_name: "PostToolUse",
+        sessionId: "s2",
+        cwd: "/w",
+        tool_name: "Write",
+        tool_input: { file_path: "/w/b.ts" },
+      }),
+    ).toEqual({
+      host: "grok",
+      event: "post-edit",
+      name: "PostToolUse",
+      sessionId: "s2",
+      cwd: "/w",
+      files: ["/w/b.ts"],
+      stopHookActive: false,
+    });
+    expect(readHookPayload({ hookEventName: "Stop", sessionId: "s3" })).toMatchObject({
+      host: "grok",
+      event: "stop",
+      name: "Stop",
+    });
+  });
+
   it("reads Cursor's stop as a stop only when it completed, and a loop as active", () => {
     const stop = { hook_event_name: "stop", conversation_id: "c", workspace_roots: ["/w"] };
     expect(readHookPayload({ ...stop, status: "completed", loop_count: 1 })).toMatchObject({
