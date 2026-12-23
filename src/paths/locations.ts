@@ -34,9 +34,9 @@ export type AgentId = (typeof AGENT_IDS)[number];
 
 export const isAgentId = (id: string): id is AgentId => AGENT_IDS.some((agent) => agent === id);
 
-/** The table's agent for an id or alias, such as `claude` or `gemini`, when there is one. */
+/** The table's agent for an id or alias, such as `claude` or `gemini`, in any case, when there is one. */
 export const agentIdOf = (id: string): AgentId | undefined => {
-  const canonical = normalizeHostId(id) ?? id;
+  const canonical = normalizeHostId(id) ?? id.trim().toLowerCase();
   return isAgentId(canonical) ? canonical : undefined;
 };
 

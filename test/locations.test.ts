@@ -467,4 +467,10 @@ describe("agent ids", () => {
     expect(agentIdOf("claude-code")).toBe("claude-code");
     expect(agentIdOf("nope")).toBeUndefined();
   });
+
+  it("trims and matches every agent id in any case", () => {
+    for (const id of AGENT_IDS) {
+      expect(agentIdOf(`  ${id.toUpperCase()}  `)).toBe(id);
+    }
+  });
 });
