@@ -115,6 +115,7 @@ export const hosts: readonly Host[] = [
     name: "Antigravity CLI",
     aliases: ["antigravity"],
     prefix: ["antigravity"],
+    envPrefixes: ["ANTIGRAVITY_", "AGY_"],
     verified: false,
   }),
   defineHost({
