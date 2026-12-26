@@ -277,6 +277,7 @@ export const joinUsage = (
   sinceMs: number,
   scanCacheRows: unknown,
 ): Record<string, string | number | null>[] => {
+  // SAFETY: scanCacheRows comes from reduceScanCache (or is absent/null), and field reads below guard runtime types via typeof/scalar.
   const cacheRows: readonly ScanCacheRow[] = Array.isArray(scanCacheRows)
     ? (scanCacheRows as readonly ScanCacheRow[])
     : [];
