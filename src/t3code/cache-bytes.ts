@@ -1,18 +1,16 @@
 // Reads T3 Code's usage cache from its bytes, so that a scan parses only the records it counts. The
 // cache is about 100 MB, and `JSON.parse` of it whole holds several times that as objects. One pass
-// over the bytes finds where each `files` entry's provider and record arrays sit, and where each
-// record's dedupe key does, and parses the root's small members; a reader then parses only the
-// arrays it needs, one file at a time, and reads the other files' keys from the index.
-// The pass also validates the JSON grammar of values it skips, without allocating their contents.
+// over the bytes finds where each `files` entry's provider and record arrays sit, validates the
+// JSON grammar of skipped values without allocating them, and parses the root's small members.
+// A reader then decodes only the gone files' records directly from bytes (keeping unescaped dedupe
+// keys as `(hash, start, end)` spans without decoding strings, falling back per tuple to
+// `JSON.parse` on non-compact tokens) and scans listed files' keys lazily only when needed.
 
-/** An array of records: where it sits in the bytes, and its records' keys in `CacheIndex.keys`. */
+/** An array of records: where it sits in the bytes. */
 export interface Records {
   /** From the `[` to past the `]`. */
   readonly start: number;
   readonly end: number;
-  /** Its keys are `keys` slots `from` to before `to`. */
-  readonly from: number;
-  readonly to: number;
 }
 
 /** A `files` entry that is an object: its path, its provider when a string, and its record arrays. */
@@ -25,22 +23,41 @@ interface CacheEntry {
   readonly t: Records | undefined;
 }
 
-/**
- * Each record's dedupe key, the string at its index 8, as three numbers per slot: its `keyHash`,
- * or -1 for one written with a `\u` escape, then where its quotes sit.
- */
-interface Keys {
-  readonly slots: Int32Array;
-}
-
 /** The cache as far as the reducer reads it. */
 export interface CacheIndex {
   readonly version: unknown;
   readonly models: unknown;
   /** In the order `JSON.parse` gives them; undefined when `files` is not an object. */
   readonly entries: readonly CacheEntry[] | undefined;
-  readonly keys: Keys;
 }
+
+/**
+ * Fast-path visitor for one compact record tuple decoded directly from bytes.
+ * When `kh >= 0`, the unescaped dedupe key is `bytes[ks..ke)` with 30-bit FNV-1a hash `kh`;
+ * when `kh === -1`, the record has no dedupe key (`null`).
+ */
+export type RecordVisitor = (
+  at: number,
+  modelIndex: number,
+  u: number,
+  c: number,
+  w: number,
+  o: number,
+  r: number,
+  kh: number,
+  ks: number,
+  ke: number,
+  w1h: number,
+  n: number,
+) => void;
+
+/** Visitor for raw key spans scanned lazily from a listed file's records. */
+export type KeySpanVisitor = (
+  hash: number,
+  openQuote: number,
+  closeQuote: number,
+  escaped: boolean,
+) => void;
 
 const QUOTE = 0x22;
 const BACKSLASH = 0x5c;
@@ -71,6 +88,21 @@ export const skipSpace = (bytes: Uint8Array, at: number) => {
 
 const digit = (byte: number) => byte >= 0x30 && byte <= 0x39;
 const hex = (byte: number) => digit(byte) || ((byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x66);
+
+/** The byte each one-letter escape stands for, by its letter; -1 for `\u` and the rest. */
+const ESCAPES = new Int16Array(256).fill(-1);
+for (const [letter, byte] of [
+  ['"', QUOTE],
+  ["\\", BACKSLASH],
+  ["/", 0x2f],
+  ["b", 0x08],
+  ["f", 0x0c],
+  ["n", 0x0a],
+  ["r", 0x0d],
+  ["t", 0x09],
+] as const) {
+  ESCAPES[letter.charCodeAt(0)] = byte;
+}
 
 /**
  * Where the string that opens at `at` closes; throws on invalid escapes or raw control bytes.
@@ -107,7 +139,7 @@ const stringEnd = (bytes: Uint8Array, at: number) => {
 };
 
 /** The string from the quote at `at` to the one at `close`, decoded. */
-const stringAt = (bytes: Uint8Array, at: number, close: number): string => {
+export const stringAt = (bytes: Uint8Array, at: number, close: number): string => {
   for (let index = at + 1; index < close; index += 1) {
     if (bytes[index] === BACKSLASH) {
       return JSON.parse(decoder.decode(bytes.subarray(at, close + 1))) as string; // A quoted string.
@@ -116,13 +148,17 @@ const stringAt = (bytes: Uint8Array, at: number, close: number): string => {
   return decoder.decode(bytes.subarray(at + 1, close));
 };
 
+/** Decodes an unescaped UTF-8 slice `bytes[start..end)`. */
+export const decodeUtf8Slice = (bytes: Uint8Array, start: number, end: number): string =>
+  start === end ? "" : decoder.decode(bytes.subarray(start, end));
+
 // FNV-1a over a key's UTF-8 bytes, kept to 30 bits: a small integer a Set holds without boxing.
 const FNV_OFFSET = 0x811c9dc5 | 0;
 const FNV_PRIME = 0x01000193;
 const HASH_MASK = 0x3fffffff;
-const ESCAPED = -1;
+export const ESCAPED_HASH = -1;
 
-/** The hash the index holds of a key: FNV-1a over its UTF-8 bytes. */
+/** The hash `eachKey` computes for a key: FNV-1a over its UTF-8 bytes. */
 export const keyHash = (key: string) => {
   let hash = FNV_OFFSET;
   const byte = (value: number) => {
@@ -154,93 +190,57 @@ export const keyHash = (key: string) => {
   return hash & HASH_MASK;
 };
 
-/** The byte each one-letter escape stands for, by its letter; -1 for `\u` and the rest. */
-const ESCAPES = new Int16Array(256).fill(-1);
-for (const [letter, byte] of [
-  ['"', QUOTE],
-  ["\\", BACKSLASH],
-  ["/", 0x2f],
-  ["b", 0x08],
-  ["f", 0x0c],
-  ["n", 0x0a],
-  ["r", 0x0d],
-  ["t", 0x09],
-] as const) {
-  ESCAPES[letter.charCodeAt(0)] = byte;
-}
+let keyClose = 0;
+let keyEscaped = false;
 
-/** The keys an index pass found so far. */
-class KeyList implements Keys {
-  slots: Int32Array;
-  count = 0;
-
-  constructor(initialCapacity = 4096) {
-    this.slots = new Int32Array(3 * initialCapacity);
-  }
-
-  /**
-   * Records the key string that opens at `at`, and returns where it closes. The hash is of the
-   * string's UTF-8 bytes, so a short escape such as `\"` is hashed as the byte it stands for; a key
-   * with a `\u` escape is left unhashed.
-   */
-  add(bytes: Uint8Array, at: number): number {
-    let hash = FNV_OFFSET;
-    const len = bytes.length;
-    for (let close = at + 1; close < len; close += 1) {
-      const code = bytes[close]!;
-      if (code > QUOTE && code !== BACKSLASH) {
-        hash = Math.imul(hash ^ code, FNV_PRIME);
-        continue;
-      }
-      if (code === QUOTE) {
-        this.push(hash & HASH_MASK, at, close);
-        return close;
-      }
-      if (code === BACKSLASH) return this.addEscaped(bytes, at, close, hash);
-      if (code < 0x20) return fail();
+/**
+ * Hashes the JSON string opening at `at` over its UTF-8 bytes and records its closing quote in
+ * `keyClose` and whether any escape was seen in `keyEscaped`; returns `ESCAPED_HASH` for `\u`.
+ */
+const hashKeyString = (bytes: Uint8Array, at: number): number => {
+  let hash = FNV_OFFSET;
+  const len = bytes.length;
+  for (let close = at + 1; close < len; close += 1) {
+    const code = bytes[close]!;
+    if (code > QUOTE && code !== BACKSLASH) {
       hash = Math.imul(hash ^ code, FNV_PRIME);
+      continue;
     }
-    return fail();
+    if (code === QUOTE) {
+      keyClose = close;
+      keyEscaped = false;
+      return hash & HASH_MASK;
+    }
+    if (code === BACKSLASH) return hashEscapedKey(bytes, at, close, hash);
+    if (code < 0x20) return fail();
+    hash = Math.imul(hash ^ code, FNV_PRIME);
   }
+  return fail();
+};
 
-  private addEscaped(bytes: Uint8Array, at: number, close: number, hash: number): number {
-    const len = bytes.length;
-    for (; close < len; close += 1) {
-      let code = bytes[close]!;
-      if (code === QUOTE) {
-        this.push(hash & HASH_MASK, at, close);
-        return close;
-      }
-      if (code < 0x20) return fail();
-      if (code === BACKSLASH) {
-        close += 1;
-        if (close >= len) return fail();
-        code = ESCAPES[bytes[close]!]!;
-        if (code === -1) {
-          close = stringEnd(bytes, at);
-          this.push(ESCAPED, at, close);
-          return close;
-        }
-      }
-      hash = Math.imul(hash ^ code, FNV_PRIME);
+const hashEscapedKey = (bytes: Uint8Array, at: number, close: number, hash: number): number => {
+  const len = bytes.length;
+  keyEscaped = true;
+  for (; close < len; close += 1) {
+    let code = bytes[close]!;
+    if (code === QUOTE) {
+      keyClose = close;
+      return hash & HASH_MASK;
     }
-    return fail();
-  }
-
-  private push(hash: number, at: number, close: number) {
-    const slot = 3 * this.count;
-    let slots = this.slots;
-    if (slot + 3 > slots.length) {
-      slots = new Int32Array(slots.length * 2);
-      slots.set(this.slots);
-      this.slots = slots;
+    if (code < 0x20) return fail();
+    if (code === BACKSLASH) {
+      close += 1;
+      if (close >= len) return fail();
+      code = ESCAPES[bytes[close]!]!;
+      if (code === -1) {
+        keyClose = stringEnd(bytes, at);
+        return ESCAPED_HASH;
+      }
     }
-    slots[slot] = hash;
-    slots[slot + 1] = at;
-    slots[slot + 2] = close;
-    this.count += 1;
+    hash = Math.imul(hash ^ code, FNV_PRIME);
   }
-}
+  return fail();
+};
 
 /** The deepest nesting the pass follows; past it, a document is not one T3 writes. */
 const MAX_DEPTH = 256;
@@ -275,142 +275,137 @@ const numberFractionOrExp = (bytes: Uint8Array, at: number): number => {
   return at;
 };
 
-/**
- * Scans an `r` or `t` record array in one flat pass, recording each record's index-8 string key
- * without recursing into `nestedEnd` or `valueEnd` for the common flat tuple fields.
- */
-const scanRecordsArray = (bytes: Uint8Array, at: number, keys: KeyList): number => {
+/** Validates one flat tuple array `[...]` starting at `at`, returning the index past `]`. */
+const scanRecordTuple = (bytes: Uint8Array, at: number): number => {
   const len = bytes.length;
   at += 1;
-  if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
-  if (at >= len) fail();
+  let code = bytes[at]!;
+  if (code <= 0x20 && SPACE[code]) {
+    at = skipSpace(bytes, at + 1);
+    code = bytes[at]!;
+  }
+  if (code === CLOSE_ARRAY) return at + 1;
+  for (;;) {
+    if (code >= 0x31 && code <= 0x39) {
+      at += 1;
+      let c = bytes[at]!;
+      while (c >= 0x30 && c <= 0x39) {
+        at += 1;
+        c = bytes[at]!;
+      }
+      if (c === COMMA) {
+        at += 1;
+        code = bytes[at]!;
+        if (code <= 0x20 && SPACE[code]) {
+          at = skipSpace(bytes, at + 1);
+          code = bytes[at]!;
+        }
+        continue;
+      }
+      if (c === CLOSE_ARRAY) return at + 1;
+      if (c === 0x2e || c === 0x65 || c === 0x45) at = numberFractionOrExp(bytes, at);
+    } else if (code === 0x30) {
+      at += 1;
+      const c = bytes[at]!;
+      if (c === COMMA) {
+        at += 1;
+        code = bytes[at]!;
+        if (code <= 0x20 && SPACE[code]) {
+          at = skipSpace(bytes, at + 1);
+          code = bytes[at]!;
+        }
+        continue;
+      }
+      if (c === CLOSE_ARRAY) return at + 1;
+      if (c === 0x2e || c === 0x65 || c === 0x45) at = numberFractionOrExp(bytes, at);
+    } else if (code === QUOTE) {
+      const start = at;
+      at += 1;
+      for (;;) {
+        const b = bytes[at]!;
+        if (b > QUOTE && b !== BACKSLASH) {
+          at += 1;
+          continue;
+        }
+        if (b === QUOTE) {
+          at += 1;
+          break;
+        }
+        at = stringEnd(bytes, start) + 1;
+        break;
+      }
+    } else if (code === 0x6e) {
+      if (bytes[at + 1] !== 0x75 || bytes[at + 2] !== 0x6c || bytes[at + 3] !== 0x6c) fail();
+      at += 4;
+    } else if (at < len) {
+      at = valueEnd(bytes, at, 2);
+    } else {
+      fail();
+    }
+    let sep = bytes[at]!;
+    if (sep === COMMA) {
+      at += 1;
+      code = bytes[at]!;
+      if (code <= 0x20 && SPACE[code]) {
+        at = skipSpace(bytes, at + 1);
+        code = bytes[at]!;
+      }
+      continue;
+    }
+    if (sep === CLOSE_ARRAY) return at + 1;
+    if (sep <= 0x20 && SPACE[sep]) {
+      at = skipSpace(bytes, at + 1);
+      sep = bytes[at]!;
+      if (sep === COMMA) {
+        at += 1;
+        code = bytes[at]!;
+        if (code <= 0x20 && SPACE[code]) {
+          at = skipSpace(bytes, at + 1);
+          code = bytes[at]!;
+        }
+        continue;
+      }
+      if (sep === CLOSE_ARRAY) return at + 1;
+    }
+    fail();
+  }
+};
+
+/** Validates an `r` or `t` record array in one flat pass without indexing keys or allocating. */
+const scanRecordsArray = (bytes: Uint8Array, at: number): number => {
+  const len = bytes.length;
+  at += 1;
   let outer = bytes[at]!;
+  if (outer <= 0x20 && SPACE[outer]) {
+    at = skipSpace(bytes, at + 1);
+    outer = bytes[at]!;
+  }
   if (outer === CLOSE_ARRAY) return at + 1;
   for (;;) {
-    if (outer === OPEN_ARRAY) {
-      at += 1;
-      if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
-      if (at >= len) fail();
-      let code = bytes[at]!;
-      if (code === CLOSE_ARRAY) {
-        at += 1;
-      } else {
-        for (let field = 0; ;) {
-          if (code <= 0x20 && SPACE[code]) {
-            at = skipSpace(bytes, at + 1);
-            if (at >= len) fail();
-            code = bytes[at]!;
-          }
-          if (code >= 0x31 && code <= 0x39) {
-            at += 1;
-            let c = -1;
-            while (at < len) {
-              c = bytes[at]!;
-              if (c < 0x30 || c > 0x39) break;
-              at += 1;
-            }
-            if (at >= len) fail();
-            if (c === COMMA) {
-              at += 1;
-              if (at >= len) fail();
-              field += 1;
-              code = bytes[at]!;
-              continue;
-            }
-            if (c === CLOSE_ARRAY) {
-              at += 1;
-              break;
-            }
-            if (c === 0x2e || c === 0x65 || c === 0x45) {
-              at = numberFractionOrExp(bytes, at);
-            }
-          } else if (code === 0x30) {
-            at += 1;
-            if (at >= len) fail();
-            const c = bytes[at]!;
-            if (c === COMMA) {
-              at += 1;
-              if (at >= len) fail();
-              field += 1;
-              code = bytes[at]!;
-              continue;
-            }
-            if (c === CLOSE_ARRAY) {
-              at += 1;
-              break;
-            }
-            if (c === 0x2e || c === 0x65 || c === 0x45) {
-              at = numberFractionOrExp(bytes, at);
-            }
-          } else if (code === QUOTE) {
-            at = field === KEY_INDEX ? keys.add(bytes, at) + 1 : stringEnd(bytes, at) + 1;
-          } else if (code === 0x6e) {
-            if (
-              at + 3 >= len ||
-              bytes[at + 1] !== 0x75 ||
-              bytes[at + 2] !== 0x6c ||
-              bytes[at + 3] !== 0x6c
-            ) {
-              fail();
-            }
-            at += 4;
-          } else {
-            at = valueEnd(bytes, at, 2);
-          }
-          if (at >= len) fail();
-          let sep = bytes[at]!;
-          if (sep === COMMA) {
-            at += 1;
-            if (at >= len) fail();
-            field += 1;
-            code = bytes[at]!;
-            continue;
-          }
-          if (sep === CLOSE_ARRAY) {
-            at += 1;
-            break;
-          }
-          if (sep <= 0x20 && SPACE[sep]) {
-            at = skipSpace(bytes, at + 1);
-            if (at >= len) fail();
-            sep = bytes[at]!;
-            if (sep === COMMA) {
-              at += 1;
-              if (at >= len) fail();
-              field += 1;
-              code = bytes[at]!;
-              continue;
-            }
-            if (sep === CLOSE_ARRAY) {
-              at += 1;
-              break;
-            }
-          }
-          fail();
-        }
-      }
-    } else {
-      at = valueEnd(bytes, at, 1);
-    }
-    if (at >= len) fail();
+    if (outer === OPEN_ARRAY) at = scanRecordTuple(bytes, at);
+    else if (at < len) at = valueEnd(bytes, at, 1);
+    else fail();
     outer = bytes[at]!;
     if (outer === COMMA) {
       at += 1;
-      if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
-      if (at >= len) fail();
       outer = bytes[at]!;
+      if (outer <= 0x20 && SPACE[outer]) {
+        at = skipSpace(bytes, at + 1);
+        outer = bytes[at]!;
+      }
       continue;
     }
     if (outer === CLOSE_ARRAY) return at + 1;
     if (outer <= 0x20 && SPACE[outer]) {
       at = skipSpace(bytes, at + 1);
-      if (at >= len) fail();
       outer = bytes[at]!;
       if (outer === COMMA) {
         at += 1;
-        if (at < len && bytes[at]! <= 0x20 && SPACE[bytes[at]!]) at = skipSpace(bytes, at + 1);
-        if (at >= len) fail();
         outer = bytes[at]!;
+        if (outer <= 0x20 && SPACE[outer]) {
+          at = skipSpace(bytes, at + 1);
+          outer = bytes[at]!;
+        }
         continue;
       }
       if (outer === CLOSE_ARRAY) return at + 1;
@@ -528,20 +523,19 @@ const members = (
 const parseAt = (bytes: Uint8Array, start: number, end: number): unknown =>
   JSON.parse(decoder.decode(bytes.subarray(start, end)));
 
-const readRecords = (bytes: Uint8Array, at: number, keys: KeyList): Records => {
-  const from = keys.count;
-  const end = scanRecordsArray(bytes, at, keys);
-  return { start: at, end, from, to: keys.count };
-};
+const readRecords = (bytes: Uint8Array, at: number): Records => ({
+  start: at,
+  end: scanRecordsArray(bytes, at),
+});
 
-const readEntry = (bytes: Uint8Array, at: number, path: string, keys: KeyList) => {
+const readEntry = (bytes: Uint8Array, at: number, path: string) => {
   let provider: string | undefined;
   let r: Records | undefined;
   let t: Records | undefined;
   const end = members(bytes, at, (key, value) => {
     const array = bytes[value] === OPEN_ARRAY;
     if (array && (key === "r" || key === "t")) {
-      const records = readRecords(bytes, value, keys);
+      const records = readRecords(bytes, value);
       if (key === "r") r = records;
       else t = records;
       return records.end;
@@ -557,7 +551,7 @@ const readEntry = (bytes: Uint8Array, at: number, path: string, keys: KeyList) =
 };
 
 /** The `files` object at `at`: its entries, a key given twice holding its first place and last value. */
-const readFiles = (bytes: Uint8Array, at: number, keys: KeyList) => {
+const readFiles = (bytes: Uint8Array, at: number) => {
   const list: (CacheEntry | undefined)[] = [];
   const places = new Map<string, number>();
   const end = members(bytes, at, (path, value) => {
@@ -571,7 +565,7 @@ const readFiles = (bytes: Uint8Array, at: number, keys: KeyList) => {
       list[place] = undefined;
       return valueEnd(bytes, value);
     }
-    const read = readEntry(bytes, value, path, keys);
+    const read = readEntry(bytes, value, path);
     list[place] = read.entry;
     return read.end;
   });
@@ -579,20 +573,19 @@ const readFiles = (bytes: Uint8Array, at: number, keys: KeyList) => {
 };
 
 /**
- * Where a T3 Code usage cache's entries and their records' keys sit, read without parsing the
- * records; throws where the bytes are not one JSON object.
+ * Where a T3 Code usage cache's entries sit, validated without parsing the records or indexing
+ * keys upfront; throws where the bytes are not one JSON object.
  */
 export const indexScanCache = (bytes: Uint8Array): CacheIndex => {
   let version: unknown;
   let models: unknown;
   let entries: CacheEntry[] | undefined;
-  const keys = new KeyList(Math.max(4096, bytes.length >> 7));
   let at = skipSpace(bytes, 0);
   if (bytes[at] !== OPEN_OBJECT) fail();
   at = members(bytes, at, (key, value) => {
     if (key === "files") {
       if (bytes[value] === OPEN_OBJECT) {
-        const files = readFiles(bytes, value, keys);
+        const files = readFiles(bytes, value);
         entries = files.entries;
         return files.end;
       }
@@ -605,28 +598,371 @@ export const indexScanCache = (bytes: Uint8Array): CacheIndex => {
     return end;
   });
   if (skipSpace(bytes, at) !== bytes.length) fail();
-  return { version, models, entries, keys: { slots: keys.slots.subarray(0, 3 * keys.count) } };
+  return { version, models, entries };
 };
 
 /** The records, parsed. */
 export const parseRecords = (bytes: Uint8Array, { start, end }: Records): unknown[] =>
   parseAt(bytes, start, end) as unknown[]; // The index found an array there.
 
+/** Skips the rest of a validated flat tuple from `at` past its closing `]`. */
+const skipRestOfTuple = (bytes: Uint8Array, at: number): number => {
+  for (;;) {
+    const b = bytes[at]!;
+    if (b === CLOSE_ARRAY) return at + 1;
+    if (b === QUOTE) {
+      at += 1;
+      for (;;) {
+        const c = bytes[at]!;
+        if (c > QUOTE && c !== BACKSLASH) {
+          at += 1;
+          continue;
+        }
+        if (c === QUOTE) {
+          at += 1;
+          break;
+        }
+        if (c === BACKSLASH) {
+          at += 2;
+          continue;
+        }
+        at += 1;
+      }
+      continue;
+    }
+    if (b === OPEN_ARRAY || b === OPEN_OBJECT) {
+      at = nestedEnd(bytes, at, 2);
+      continue;
+    }
+    at += 1;
+  }
+};
+
+/** Scans one validated tuple `[...]` for its field-8 key string, returning the index past `]`. */
+const scanTupleKeySpan = (bytes: Uint8Array, at: number, visit: KeySpanVisitor): number => {
+  at += 1;
+  let code = bytes[at]!;
+  if (code <= 0x20 && SPACE[code]) {
+    at = skipSpace(bytes, at + 1);
+    code = bytes[at]!;
+  }
+  if (code === CLOSE_ARRAY) return at + 1;
+  for (let field = 0; ;) {
+    if (field === KEY_INDEX) {
+      if (code === QUOTE) {
+        const hash = hashKeyString(bytes, at);
+        visit(hash, at, keyClose, keyEscaped);
+        return skipRestOfTuple(bytes, keyClose + 1);
+      }
+      return skipRestOfTuple(bytes, at);
+    }
+    if (code >= 0x30 && code <= 0x39) {
+      at += 1;
+      let c = bytes[at]!;
+      while (c >= 0x30 && c <= 0x39) {
+        at += 1;
+        c = bytes[at]!;
+      }
+      if (c === COMMA) {
+        at += 1;
+        field += 1;
+        code = bytes[at]!;
+        if (code <= 0x20 && SPACE[code]) {
+          at = skipSpace(bytes, at + 1);
+          code = bytes[at]!;
+        }
+        continue;
+      }
+      if (c === CLOSE_ARRAY) return at + 1;
+      if (c === 0x2e || c === 0x65 || c === 0x45) at = numberFractionOrExp(bytes, at);
+    } else if (code === QUOTE) {
+      at = stringEnd(bytes, at) + 1;
+    } else if (code === 0x6e) {
+      at += 4;
+    } else {
+      at = valueEnd(bytes, at, 2);
+    }
+    let sep = bytes[at]!;
+    if (sep === COMMA) {
+      at += 1;
+      field += 1;
+      code = bytes[at]!;
+      if (code <= 0x20 && SPACE[code]) {
+        at = skipSpace(bytes, at + 1);
+        code = bytes[at]!;
+      }
+      continue;
+    }
+    if (sep === CLOSE_ARRAY) return at + 1;
+    at = skipSpace(bytes, at + 1);
+    sep = bytes[at]!;
+    if (sep === COMMA) {
+      at += 1;
+      field += 1;
+      code = bytes[at]!;
+      if (code <= 0x20 && SPACE[code]) {
+        at = skipSpace(bytes, at + 1);
+        code = bytes[at]!;
+      }
+      continue;
+    }
+    return at + 1;
+  }
+};
+
+/** Walks each element in a validated `records` array, calling `onTuple` on `[` elements. */
+const walkRecordArray = (
+  bytes: Uint8Array,
+  { start, end }: Records,
+  onTuple: (elemStart: number) => number,
+) => {
+  if (end - start <= 2) return;
+  let at = start + 1;
+  let outer = bytes[at]!;
+  if (outer <= 0x20 && SPACE[outer]) {
+    at = skipSpace(bytes, at + 1);
+    outer = bytes[at]!;
+  }
+  if (outer === CLOSE_ARRAY) return;
+  for (;;) {
+    at = outer === OPEN_ARRAY ? onTuple(at) : valueEnd(bytes, at, 1);
+    outer = bytes[at]!;
+    if (outer === COMMA) {
+      at += 1;
+      outer = bytes[at]!;
+      if (outer <= 0x20 && SPACE[outer]) {
+        at = skipSpace(bytes, at + 1);
+        outer = bytes[at]!;
+      }
+      continue;
+    }
+    if (outer === CLOSE_ARRAY) return;
+    at = skipSpace(bytes, at + 1);
+    outer = bytes[at]!;
+    if (outer === COMMA) {
+      at += 1;
+      outer = bytes[at]!;
+      if (outer <= 0x20 && SPACE[outer]) {
+        at = skipSpace(bytes, at + 1);
+        outer = bytes[at]!;
+      }
+      continue;
+    }
+    return;
+  }
+};
+
+/** Lazily scans `records` and invokes `visit` with each field-8 key string's hash and byte span. */
+export const eachKeySpan = (bytes: Uint8Array, records: Records, visit: KeySpanVisitor) => {
+  walkRecordArray(bytes, records, (at) => scanTupleKeySpan(bytes, at, visit));
+};
+
 /**
- * Calls `found` with each of the records' keys whose hash `wanted` holds, so that the others are
- * never decoded. A key written with a `\u` escape is always passed, since it has no hash.
+ * Lazily scans `records` for field-8 dedupe keys whose hash `wanted` holds, calling `found` only
+ * for matches (and keys written with a `\u` escape). Runs only on validated cache spans.
  */
 export const eachKey = (
   bytes: Uint8Array,
-  index: CacheIndex,
-  { from, to }: Records,
+  records: Records,
   wanted: ReadonlySet<number>,
   found: (key: string) => void,
 ) => {
-  const { slots } = index.keys;
-  for (let slot = 3 * from; slot < 3 * to; slot += 3) {
-    const hash = slots[slot]!;
-    if (hash === ESCAPED || wanted.has(hash))
-      found(stringAt(bytes, slots[slot + 1]!, slots[slot + 2]!));
+  eachKeySpan(bytes, records, (hash, open, close) => {
+    if (hash === ESCAPED_HASH || wanted.has(hash)) found(stringAt(bytes, open, close));
+  });
+};
+
+// Fast-path byte decoder for compact record tuples: falls back per tuple to `JSON.parse` on any
+// escaped string, scientific notation, negative/fractional counter, whitespace, or unexpected token.
+// Scratch buffer holds parsed numeric fields [at, modelIndex, u, c, w, o, r, w1h, n].
+const FAST_TUPLE = new Float64Array(9);
+
+const isTupleDelim = (byte: number) => byte === COMMA || byte === CLOSE_ARRAY;
+
+const isNullToken = (bytes: Uint8Array, p: number) =>
+  bytes[p] === 0x6e &&
+  bytes[p + 1] === 0x75 &&
+  bytes[p + 2] === 0x6c &&
+  bytes[p + 3] === 0x6c &&
+  isTupleDelim(bytes[p + 4]!);
+
+/** Reads a non-negative integer (<= `maxDigits`) into `FAST_TUPLE[slot]`, returning next index or -1. */
+const readFastUint = (bytes: Uint8Array, p: number, maxDigits: number, slot: number): number => {
+  const first = bytes[p]!;
+  if (first === 0x30) {
+    if (!isTupleDelim(bytes[p + 1]!)) return -1;
+    FAST_TUPLE[slot] = 0;
+    return p + 1;
   }
+  if (first < 0x31 || first > 0x39) return -1;
+  let value = first - 0x30;
+  let i = p + 1;
+  const limit = p + maxDigits;
+  while (i < limit) {
+    const c = bytes[i]!;
+    if (c < 0x30 || c > 0x39) break;
+    value = value * 10 + (c - 0x30);
+    i += 1;
+  }
+  if (!isTupleDelim(bytes[i]!)) return -1;
+  FAST_TUPLE[slot] = value;
+  return i;
+};
+
+/** Reads a non-negative integer (<= 15 digits) or `null` (as 0) into `FAST_TUPLE[slot]`, returning next index or -1. */
+const readFastCounter = (bytes: Uint8Array, p: number, slot: number): number => {
+  if (isNullToken(bytes, p)) {
+    FAST_TUPLE[slot] = 0;
+    return p + 4;
+  }
+  return readFastUint(bytes, p, 15, slot);
+};
+
+/** Skips a compact ignored field (non-negative int/decimal, `null`, or unescaped string), returning next index or -1. */
+const skipFastField = (bytes: Uint8Array, p: number): number => {
+  const c = bytes[p]!;
+  if (c >= 0x30 && c <= 0x39) {
+    p += 1;
+    while (bytes[p]! >= 0x30 && bytes[p]! <= 0x39) p += 1;
+    if (bytes[p] === 0x2e) {
+      p += 1;
+      if (bytes[p]! < 0x30 || bytes[p]! > 0x39) return -1;
+      while (bytes[p]! >= 0x30 && bytes[p]! <= 0x39) p += 1;
+    }
+    return isTupleDelim(bytes[p]!) ? p : -1;
+  }
+  if (isNullToken(bytes, p)) return p + 4;
+  if (c === QUOTE) {
+    p += 1;
+    for (;;) {
+      const b = bytes[p]!;
+      if (b > QUOTE && b !== BACKSLASH) {
+        p += 1;
+        continue;
+      }
+      if (b === QUOTE) break;
+      if (b === BACKSLASH || b < 0x20) return -1;
+      p += 1;
+    }
+    return isTupleDelim(bytes[p + 1]!) ? p + 1 : -1;
+  }
+  return -1;
+};
+
+/** Decodes optional fields 11..14+ starting at the delimiter after field 10 (`speed`). */
+const decodeOptionalTail = (bytes: Uint8Array, p: number): number => {
+  FAST_TUPLE[7] = 0;
+  FAST_TUPLE[8] = 1;
+  if (bytes[p] !== COMMA) return p;
+  p = skipFastField(bytes, p + 1); // Field 11 (`rateModelIndex`)
+  if (p < 0 || bytes[p] !== COMMA) return p;
+  p = skipFastField(bytes, p + 1); // Field 12 (`unresolvedServiceTierTurnId`)
+  if (p < 0 || bytes[p] !== COMMA) return p;
+  p = readFastCounter(bytes, p + 1, 7); // Field 13 (`cacheCreation1h`)
+  if (p < 0 || bytes[p] !== COMMA) return p;
+  p = readFastCounter(bytes, p + 1, 8); // Field 14 (`modelCalls`): explicit `null` -> 0
+  if (p < 0) return -1;
+  while (bytes[p] === COMMA) {
+    p = skipFastField(bytes, p + 1);
+    if (p < 0) return -1;
+  }
+  return p;
+};
+
+/** Decodes one compact tuple starting at `[` into `FAST_TUPLE`; returns past `]`, or -1 to bail to `JSON.parse`. */
+const decodeFastTuple = (bytes: Uint8Array, elemStart: number, visit: RecordVisitor): number => {
+  let p = readFastUint(bytes, elemStart + 1, 15, 0); // Field 0: at
+  if (p < 0) return -1;
+  if (bytes[p] === CLOSE_ARRAY) return p + 1;
+
+  p = readFastUint(bytes, p + 1, 9, 1); // Field 1: modelIndex
+  if (p < 0) return -1;
+  if (bytes[p] === CLOSE_ARRAY) return p + 1;
+
+  p = skipFastField(bytes, p + 1); // Field 2: sessionIndex
+  if (p < 0) return -1;
+  if (bytes[p] === CLOSE_ARRAY) return p + 1;
+
+  // Fields 3..7: u, c, w, o, r
+  for (let slot = 2; slot < 7; slot += 1) {
+    p = readFastCounter(bytes, p + 1, slot);
+    if (p < 0) return -1;
+    if (bytes[p] === CLOSE_ARRAY) return p + 1;
+  }
+
+  // Field 8: key (`null` or unescaped string hashed in-place)
+  p += 1;
+  let kh = -1;
+  let ks = -1;
+  let ke = -1;
+  if (bytes[p] === QUOTE) {
+    let hash = FNV_OFFSET;
+    ks = p + 1;
+    p = ks;
+    for (;;) {
+      const b = bytes[p]!;
+      if (b > QUOTE && b !== BACKSLASH) {
+        hash = Math.imul(hash ^ b, FNV_PRIME);
+        p += 1;
+        continue;
+      }
+      if (b === QUOTE) break;
+      if (b === BACKSLASH || b < 0x20) return -1;
+      hash = Math.imul(hash ^ b, FNV_PRIME);
+      p += 1;
+    }
+    ke = p;
+    p += 1;
+    if (!isTupleDelim(bytes[p]!)) return -1;
+    kh = hash & HASH_MASK;
+  } else if (isNullToken(bytes, p)) {
+    p += 4;
+  } else return -1;
+  if (bytes[p] === CLOSE_ARRAY) return p + 1;
+
+  // Field 9 (reportedCostUsd) & Field 10 (speed, minimum tuple length = 11)
+  p = skipFastField(bytes, p + 1);
+  if (p < 0) return -1;
+  if (bytes[p] === CLOSE_ARRAY) return p + 1;
+
+  p = skipFastField(bytes, p + 1);
+  if (p < 0) return -1;
+  p = decodeOptionalTail(bytes, p);
+  if (p < 0) return -1;
+
+  visit(
+    FAST_TUPLE[0]!,
+    FAST_TUPLE[1]!,
+    FAST_TUPLE[2]!,
+    FAST_TUPLE[3]!,
+    FAST_TUPLE[4]!,
+    FAST_TUPLE[5]!,
+    FAST_TUPLE[6]!,
+    kh,
+    ks,
+    ke,
+    FAST_TUPLE[7]!,
+    FAST_TUPLE[8]!,
+  );
+  return p + 1;
+};
+
+/**
+ * Decodes each tuple in `records` directly from `bytes`, falling back per tuple to `JSON.parse`
+ * via `onFallback` whenever a tuple contains escapes, scientific notation, whitespace, or other
+ * non-compact tokens.
+ */
+export const forEachRecord = (
+  bytes: Uint8Array,
+  records: Records,
+  onFast: RecordVisitor,
+  onFallback: (row: unknown) => void,
+) => {
+  walkRecordArray(bytes, records, (at) => {
+    const next = decodeFastTuple(bytes, at, onFast);
+    if (next >= 0) return next;
+    const elemEnd = valueEnd(bytes, at, 1);
+    onFallback(parseAt(bytes, at, elemEnd));
+    return elemEnd;
+  });
 };
