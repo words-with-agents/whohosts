@@ -22,18 +22,22 @@
 // it: copies keep each counter's maximum, in the first copy's file. A key a listed transcript
 // also holds counts there, so its copies here are dropped. The rows hold session ids and the
 // project folder's name, so they are bound into a store's query and never reach a Fact.
+import {
+  decodeUtf8Slice,
+  eachKeySpan,
+  ESCAPED_HASH,
+  forEachRecord,
+  indexScanCache,
+  keyHash,
+  stringAt,
+  type CacheIndex,
+  type Records,
+} from "./cache-bytes.ts";
+
 type Day = string;
 
 const count = (value: unknown): number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
-import {
-  eachKey,
-  indexScanCache,
-  keyHash,
-  parseRecords,
-  type CacheIndex,
-  type Records,
-} from "./cache-bytes.ts";
 
 /** Daily token totals, hourly request counts, or a conversation start. */
 export interface ScanCacheRow {
@@ -129,6 +133,12 @@ export interface ScanCacheOptions {
 interface Usage {
   at: number;
   model: string;
+  /** 30-bit FNV-1a hash of the dedupe key, or -1 when unkeyed. */
+  kh: number;
+  /** Byte span `[ks, ke)` in `bytes` for unescaped fast-path keys, or -1 for fallback keys. */
+  ks: number;
+  ke: number;
+  /** Decoded dedupe key when created via the fallback path (or lazily decoded on cross-path compare). */
   key: string | undefined;
   u: number;
   c: number;
@@ -143,11 +153,20 @@ interface Usage {
   file: CacheFile;
 }
 
-const COUNTERS = ["u", "c", "w", "w1h", "rw", "o", "r", "n"] as const;
-type Counter = (typeof COUNTERS)[number];
+type Counter = "u" | "c" | "w" | "w1h" | "rw" | "o" | "r" | "n";
 const usageSignature = (record: Usage) =>
-  JSON.stringify([record.at, record.model, ...COUNTERS.map((counter) => record[counter])]);
-const zero = () => ({ u: 0, c: 0, w: 0, w1h: 0, rw: 0, o: 0, r: 0, n: 0, a: 0 });
+  JSON.stringify([
+    record.at,
+    record.model,
+    record.u,
+    record.c,
+    record.w,
+    record.w1h,
+    record.rw,
+    record.o,
+    record.r,
+    record.n,
+  ]);
 type Sum = Pick<ScanCacheRow, "s" | "sub" | "dir" | "day" | "model"> &
   Record<Counter | "a", number>;
 
@@ -173,10 +192,14 @@ const decode = (
   if (typeof at !== "number" || typeof model !== "string") return undefined;
   if (!(at >= FIRST_DAY_MS && at < AFTER_LAST_DAY_MS)) return undefined;
   if (provider === "claude" && model === SYNTHETIC) return undefined;
+  const decodedKey = typeof key === "string" ? key : undefined;
   return {
     at,
     model,
-    key: typeof key === "string" ? key : undefined,
+    kh: decodedKey === undefined ? -1 : keyHash(decodedKey),
+    ks: -1,
+    ke: -1,
+    key: decodedKey,
     u: count(u),
     c: count(c),
     w: count(w),
@@ -192,14 +215,143 @@ const decode = (
 
 /** T3's `mergeUsageCopies`: each counter's maximum, in the held copy's place. */
 const merge = (held: Usage, copy: Usage) => {
-  held.u = Math.max(held.u, copy.u);
-  held.c = Math.max(held.c, copy.c);
-  held.w = Math.max(held.w, copy.w);
-  held.w1h = Math.max(held.w1h, copy.w1h);
-  held.o = Math.max(held.o, copy.o);
-  held.r = Math.max(held.r, copy.r);
-  held.n = Math.max(held.n, copy.n);
+  if (copy.u > held.u) held.u = copy.u;
+  if (copy.c > held.c) held.c = copy.c;
+  if (copy.w > held.w) held.w = copy.w;
+  if (copy.w1h > held.w1h) held.w1h = copy.w1h;
+  if (copy.o > held.o) held.o = copy.o;
+  if (copy.r > held.r) held.r = copy.r;
+  if (copy.n > held.n) held.n = copy.n;
 };
+
+const bytesEqual = (bytes: Uint8Array, s1: number, e1: number, s2: number, e2: number): boolean => {
+  const len = e1 - s1;
+  if (len !== e2 - s2) return false;
+  for (let i = 0; i < len; i += 1) {
+    if (bytes[s1 + i] !== bytes[s2 + i]) return false;
+  }
+  return true;
+};
+
+const keyStringOf = (bytes: Uint8Array, record: Usage): string => {
+  if (record.key === undefined) record.key = decodeUtf8Slice(bytes, record.ks, record.ke);
+  return record.key;
+};
+
+const sameRecordKey = (bytes: Uint8Array, a: Usage, b: Usage): boolean => {
+  if (a.ks >= 0 && b.ks >= 0) return bytesEqual(bytes, a.ks, a.ke, b.ks, b.ke);
+  return keyStringOf(bytes, a) === keyStringOf(bytes, b);
+};
+
+/**
+ * Open-addressed `Int32Array` hash table mapping dedupe keys to their first `Usage` copy without
+ * allocating JS strings for unescaped keys. Preserves insertion order in `items`.
+ */
+class HeldKeyTable {
+  readonly items: (Usage | undefined)[] = [];
+  alive = 0;
+  private table: Int32Array;
+  private mask: number;
+
+  constructor(expectedKeys: number) {
+    let cap = 1024;
+    const minCap = expectedKeys * 2;
+    while (cap < minCap) cap <<= 1;
+    this.table = new Int32Array(cap);
+    this.mask = cap - 1;
+  }
+
+  addOrMerge(bytes: Uint8Array, record: Usage) {
+    if ((this.items.length + 1) * 2 > this.table.length) this.grow();
+    const table = this.table;
+    const mask = this.mask;
+    const hash = record.kh;
+    let slot = hash & mask;
+    for (;;) {
+      const entry = table[slot]!;
+      if (entry === 0) {
+        this.items.push(record);
+        table[slot] = this.items.length;
+        this.alive += 1;
+        return;
+      }
+      const existing = this.items[entry - 1]!;
+      if (existing.kh === hash && sameRecordKey(bytes, existing, record)) {
+        merge(existing, record);
+        return;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  deleteSpan(
+    bytes: Uint8Array,
+    hash: number,
+    openQuote: number,
+    closeQuote: number,
+    escaped: boolean,
+  ) {
+    if (hash === ESCAPED_HASH) {
+      const decoded = stringAt(bytes, openQuote, closeQuote);
+      this.deleteString(bytes, keyHash(decoded), decoded);
+      return;
+    }
+    const table = this.table;
+    const mask = this.mask;
+    let slot = hash & mask;
+    const start = openQuote + 1;
+    let decoded: string | undefined;
+    for (;;) {
+      const entry = table[slot]!;
+      if (entry === 0) return;
+      const existing = this.items[entry - 1];
+      if (existing !== undefined && existing.kh === hash) {
+        const match =
+          !escaped && existing.ks >= 0
+            ? bytesEqual(bytes, existing.ks, existing.ke, start, closeQuote)
+            : (decoded ??= stringAt(bytes, openQuote, closeQuote)) === keyStringOf(bytes, existing);
+        if (match) {
+          this.items[entry - 1] = undefined;
+          this.alive -= 1;
+          return;
+        }
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  private deleteString(bytes: Uint8Array, hash: number, key: string) {
+    const table = this.table;
+    const mask = this.mask;
+    let slot = hash & mask;
+    for (;;) {
+      const entry = table[slot]!;
+      if (entry === 0) return;
+      const existing = this.items[entry - 1];
+      if (existing !== undefined && existing.kh === hash && keyStringOf(bytes, existing) === key) {
+        this.items[entry - 1] = undefined;
+        this.alive -= 1;
+        return;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  private grow() {
+    const cap = this.table.length * 2;
+    const next = new Int32Array(cap);
+    const mask = cap - 1;
+    const items = this.items;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]!;
+      let slot = item.kh & mask;
+      while (next[slot] !== 0) slot = (slot + 1) & mask;
+      next[slot] = i + 1;
+    }
+    this.table = next;
+    this.mask = mask;
+  }
+}
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
@@ -222,53 +374,17 @@ export const openScanCache = (bytes: Uint8Array): OpenedScanCache => ({
 /** The cache versions whose records this reads. */
 const VERSIONS: readonly unknown[] = [17, 18];
 
-/** A file's records in time order, each with its seconds of work and, when asked, its rewrite. */
-const fileRecords = (
-  bytes: Uint8Array,
-  spans: readonly (Records | undefined)[],
-  file: CacheFile,
-  models: readonly unknown[],
-  options: ScanCacheOptions,
-): Usage[] => {
-  const records: Usage[] = [];
-  for (const span of spans) {
-    if (!span) continue;
-    for (const row of parseRecords(bytes, span)) {
-      const record = decode(row, models, file, options.provider);
-      if (record) records.push(record);
-    }
-  }
-  records.sort((a, b) => a.at - b.at);
-  let previous: number | undefined;
-  for (const record of records) {
-    record.a = options.gap(previous, record.at);
-    previous = record.at;
-  }
-  if (options.rewrites) {
-    let minute: number | undefined;
-    let model: string | undefined;
-    for (const record of records) {
-      const now = Math.floor(record.at / MINUTE_MS);
-      const gap = minute === undefined ? -1 : now - minute;
-      if (record.model === model && gap >= REWRITE_MINUTES[0] && gap < REWRITE_MINUTES[1]) {
-        record.rw = Math.max(0, record.w - record.w1h);
-      }
-      minute = now;
-      model = record.model;
-    }
-  }
-  return records;
-};
-
 /**
  * The records of the files gone from this scan, each copy counted once: a keyed record merged into
  * its first copy, and an unkeyed one of a copied Codex thread only past the times an earlier file
  * of it holds it. With each file's first record, or each Codex thread's, which marks its start.
  */
-const countOnce = (gone: Usage[][], options: ScanCacheOptions) => {
+const countOnce = (bytes: Uint8Array, gone: Usage[][], options: ScanCacheOptions) => {
   // The first copy of a key holds it, so the earliest file is where a copied request counts.
   gone.sort((a, b) => a[0]!.at - b[0]!.at);
-  const held = new Map<string, Usage>();
+  let totalRecords = 0;
+  for (const records of gone) totalRecords += records.length;
+  const held = new HeldKeyTable(totalRecords);
   const kept: Usage[] = [];
   const starts = new Map<CacheFile | string, Usage>();
   const copiedThreads = new Map<string, Map<string, number>>();
@@ -282,7 +398,7 @@ const countOnce = (gone: Usage[][], options: ScanCacheOptions) => {
     const maxOccurrences = copiedThreads.get(records[0]!.file.session);
     const occurrences = maxOccurrences && new Map<string, number>();
     for (const record of records) {
-      if (record.key === undefined) {
+      if (record.kh < 0) {
         if (maxOccurrences && occurrences) {
           const signature = usageSignature(record);
           const times = (occurrences.get(signature) ?? 0) + 1;
@@ -293,9 +409,7 @@ const countOnce = (gone: Usage[][], options: ScanCacheOptions) => {
         kept.push(record);
         continue;
       }
-      const first = held.get(record.key);
-      if (first) merge(first, record);
-      else held.set(record.key, record);
+      held.addOrMerge(bytes, record);
     }
   }
   return { held, kept, starts: starts.values() };
@@ -308,7 +422,8 @@ interface FilePlace {
 
 /** `records` as rows per file place, UTC day and model, by hour when asked; and a row per start. */
 const sumRows = (
-  records: Iterable<Usage>,
+  kept: readonly Usage[],
+  heldItems: readonly (Usage | undefined)[],
   starts: Iterable<Usage>,
   options: ScanCacheOptions,
 ): ScanCacheRow[] => {
@@ -327,33 +442,87 @@ const sumRows = (
   const byPlace = new Map<string, FilePlace>();
   const sums: Sum[] = [];
   const hours: (Omit<ScanCacheRow, "n"> & { n: number })[] = [];
-  for (const record of records) {
+  let lastFile: CacheFile | undefined;
+  let lastPlace: FilePlace | undefined;
+  let lastDayNumber = NaN;
+  let lastDay: Day = "";
+  let lastModels: Map<string, Sum> | undefined;
+  let lastModel: string | undefined;
+  let lastSum: Sum | undefined;
+  let lastHourKey = NaN;
+  let lastHourRow: (Omit<ScanCacheRow, "n"> & { n: number }) | undefined;
+  const add = (record: Usage) => {
     const { file } = record;
-    const { session, subagent, dir } = file;
-    let place = byFile.get(file);
-    if (!place) {
-      const id = JSON.stringify([session, subagent, dir]);
-      place = byPlace.get(id);
-      if (!place) {
-        place = { sums: new Map(), hours: new Map() };
-        byPlace.set(id, place);
+    let place: FilePlace;
+    if (file === lastFile) {
+      place = lastPlace!;
+    } else {
+      let existingPlace = byFile.get(file);
+      if (!existingPlace) {
+        const id = JSON.stringify([file.session, file.subagent, file.dir]);
+        existingPlace = byPlace.get(id);
+        if (!existingPlace) {
+          existingPlace = { sums: new Map(), hours: new Map() };
+          byPlace.set(id, existingPlace);
+        }
+        byFile.set(file, existingPlace);
       }
-      byFile.set(file, place);
+      place = existingPlace;
+      lastFile = file;
+      lastPlace = place;
+      lastDayNumber = NaN;
+      lastModel = undefined;
+      lastHourKey = NaN;
     }
     // Date truncates a fractional time toward zero.
     const time = Math.trunc(record.at);
     const dayNumber = Math.floor(time / DAY_MS);
-    const day = utcDay(dayNumber, time);
-    let models = place.sums.get(dayNumber);
-    if (!models) {
-      models = new Map();
-      place.sums.set(dayNumber, models);
+    let models: Map<string, Sum>;
+    let day: Day;
+    if (dayNumber === lastDayNumber) {
+      models = lastModels!;
+      day = lastDay;
+    } else {
+      day = utcDay(dayNumber, time);
+      let existingModels = place.sums.get(dayNumber);
+      if (!existingModels) {
+        existingModels = new Map();
+        place.sums.set(dayNumber, existingModels);
+      }
+      models = existingModels;
+      lastDayNumber = dayNumber;
+      lastDay = day;
+      lastModels = models;
+      lastModel = undefined;
     }
-    let sum = models.get(record.model);
-    if (!sum) {
-      sum = { s: session, sub: subagent ? 1 : 0, dir, day, model: record.model, ...zero() };
-      models.set(record.model, sum);
-      sums.push(sum);
+    let sum: Sum;
+    if (record.model === lastModel) {
+      sum = lastSum!;
+    } else {
+      let existingSum = models.get(record.model);
+      if (!existingSum) {
+        existingSum = {
+          s: file.session,
+          sub: file.subagent ? 1 : 0,
+          dir: file.dir,
+          day,
+          model: record.model,
+          u: 0,
+          c: 0,
+          w: 0,
+          w1h: 0,
+          rw: 0,
+          o: 0,
+          r: 0,
+          n: 0,
+          a: 0,
+        };
+        models.set(record.model, existingSum);
+        sums.push(existingSum);
+      }
+      sum = existingSum;
+      lastModel = record.model;
+      lastSum = sum;
     }
     sum.u += record.u;
     sum.c += record.c;
@@ -366,14 +535,32 @@ const sumRows = (
     sum.a += record.a;
     if (options.hours && record.n > 0) {
       const hour = Math.floor((time - dayNumber * DAY_MS) / HOUR_MS);
-      const existing = place.hours.get(dayNumber * 24 + hour);
-      if (existing) existing.n += record.n;
-      else {
-        const row = { s: session, sub: subagent ? 1 : 0, dir, day, hour, n: record.n } as const;
-        place.hours.set(dayNumber * 24 + hour, row);
-        hours.push(row);
+      const hourKey = dayNumber * 24 + hour;
+      if (hourKey === lastHourKey) {
+        lastHourRow!.n += record.n;
+      } else {
+        let existing = place.hours.get(hourKey);
+        if (existing) existing.n += record.n;
+        else {
+          existing = {
+            s: file.session,
+            sub: file.subagent ? 1 : 0,
+            dir: file.dir,
+            day,
+            hour,
+            n: record.n,
+          };
+          place.hours.set(hourKey, existing);
+          hours.push(existing);
+        }
+        lastHourKey = hourKey;
+        lastHourRow = existing;
       }
     }
+  };
+  for (const record of kept) add(record);
+  for (const record of heldItems) {
+    if (record !== undefined) add(record);
   }
   const rows: ScanCacheRow[] = [...sums, ...hours];
   for (const { file, at } of starts) {
@@ -391,9 +578,10 @@ const sumRows = (
 
 /**
  * The provider's files in T3 Code's usage cache that this scan did not list, as rows per session,
- * file kind, day and model, plus one `start` row per Codex thread or Claude file. It parses only the
- * records of the files it counts, one file at a time; of a listed file it reads only the keys the
- * index holds. A record it cannot read gives no rows; a document of another version or shape throws.
+ * file kind, day and model, plus one `start` row per Codex thread or Claude file. It decodes only
+ * the records of the files it counts, one file at a time, and scans listed files' keys lazily only
+ * when there are held keys to deduplicate. A record it cannot read gives no rows; a document of
+ * another version or shape throws.
  */
 export const reduceScanCache = (
   { bytes, index }: OpenedScanCache,
@@ -402,29 +590,111 @@ export const reduceScanCache = (
   const { version, models, entries } = index;
   if (!VERSIONS.includes(version)) throw new Error("not a T3 Code usage cache of a known version");
   if (!entries || !Array.isArray(models)) throw new Error("not a T3 Code usage cache");
+  const modelNames = Array.from(models, (m) =>
+    typeof m === "string" && !(options.provider === "claude" && m === SYNTHETIC) ? m : undefined,
+  );
   const gone: Usage[][] = [];
   const listed: Records[] = [];
+
+  // Reused per-file state so V8 compiles one monomorphic callback pair across all files.
+  let currentFile!: CacheFile;
+  let currentRecords!: Usage[];
+  let sorted = true;
+  let lastAt = -Infinity;
+  const onFast = (
+    at: number,
+    modelIndex: number,
+    u: number,
+    c: number,
+    w: number,
+    o: number,
+    rCount: number,
+    kh: number,
+    ks: number,
+    ke: number,
+    w1h: number,
+    n: number,
+  ) => {
+    const model = modelNames[modelIndex];
+    if (model === undefined || !(at >= FIRST_DAY_MS && at < AFTER_LAST_DAY_MS)) return;
+    if (at < lastAt) sorted = false;
+    lastAt = at;
+    currentRecords.push({
+      at,
+      model,
+      kh,
+      ks,
+      ke,
+      key: undefined,
+      u,
+      c,
+      w,
+      w1h,
+      o,
+      r: rCount,
+      n,
+      rw: 0,
+      a: 0,
+      file: currentFile,
+    });
+  };
+  const onFallback = (row: unknown) => {
+    const record = decode(row, models, currentFile, options.provider);
+    if (!record) return;
+    if (record.at < lastAt) sorted = false;
+    lastAt = record.at;
+    currentRecords.push(record);
+  };
+
   for (const entry of entries) {
     if (entry.provider !== options.provider) continue;
     const file = options.file(entry.path);
     if (!file) continue;
     if (options.native.has(file.id)) {
-      if (entry.r && entry.r.from < entry.r.to) listed.push(entry.r);
-      if (entry.t && entry.t.from < entry.t.to) listed.push(entry.t);
+      if (entry.r && entry.r.end - entry.r.start > 2) listed.push(entry.r);
+      if (entry.t && entry.t.end - entry.t.start > 2) listed.push(entry.t);
       continue;
     }
-    const records = fileRecords(bytes, [entry.r, entry.t], file, models, options);
-    if (records.length > 0) gone.push(records);
+    currentFile = file;
+    currentRecords = [];
+    sorted = true;
+    lastAt = -Infinity;
+    if (entry.r) forEachRecord(bytes, entry.r, onFast, onFallback);
+    if (entry.t) forEachRecord(bytes, entry.t, onFast, onFallback);
+    if (currentRecords.length === 0) continue;
+    if (!sorted) currentRecords.sort((a, b) => a.at - b.at);
+    let previous: number | undefined;
+    for (const record of currentRecords) {
+      record.a = options.gap(previous, record.at);
+      previous = record.at;
+    }
+    if (options.rewrites) {
+      let minute: number | undefined;
+      let model: string | undefined;
+      for (const record of currentRecords) {
+        const now = Math.floor(record.at / MINUTE_MS);
+        const gap = minute === undefined ? -1 : now - minute;
+        if (record.model === model && gap >= REWRITE_MINUTES[0] && gap < REWRITE_MINUTES[1]) {
+          record.rw = Math.max(0, record.w - record.w1h);
+        }
+        minute = now;
+        model = record.model;
+      }
+    }
+    gone.push(currentRecords);
   }
 
-  const { held, kept, starts } = countOnce(gone, options);
-  if (held.size > 0 && listed.length > 0) {
-    const wanted = new Set<number>();
-    for (const key of held.keys()) wanted.add(keyHash(key));
-    const drop = (key: string) => held.delete(key);
-    for (const records of listed) eachKey(bytes, index, records, wanted, drop);
+  const { held, kept, starts } = countOnce(bytes, gone, options);
+  if (held.alive > 0 && listed.length > 0) {
+    const dropSpan = (hash: number, open: number, close: number, escaped: boolean) => {
+      held.deleteSpan(bytes, hash, open, close, escaped);
+    };
+    for (const records of listed) {
+      eachKeySpan(bytes, records, dropSpan);
+      if (held.alive === 0) break;
+    }
   }
-  return sumRows([...kept, ...held.values()], starts, options);
+  return sumRows(kept, held.items, starts, options);
 };
 
 /** T3 Code's usage cache, the newest version in its data folder. */

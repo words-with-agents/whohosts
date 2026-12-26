@@ -52,7 +52,7 @@ const keysOf = (bytes: Uint8Array, index: CacheIndex, wanted: ReadonlySet<number
   const keys: string[] = [];
   for (const entry of index.entries ?? []) {
     for (const records of [entry.r, entry.t]) {
-      if (records) eachKey(bytes, index, records, wanted, (key) => keys.push(key));
+      if (records) eachKey(bytes, records, wanted, (key) => keys.push(key));
     }
   }
   return keys;
@@ -268,5 +268,135 @@ describe("reduceScanCache", () => {
   it("throws on another version", () => {
     expect(() => reduce(19)).toThrow();
     expect(() => reduce("17")).toThrow();
+  });
+
+  it("matches JSON.parse decoding across escaped keys, scientific notation, whitespace, numbers, and optional fields", () => {
+    const at = Date.UTC(2026, 10, 21, 9);
+    // Raw JSON exercises fast path + fallback triggers side by side:
+    // - escaped keys (\", \\, \/, \u00e9) matching unescaped copies across gone & listed files
+    // - scientific notation, floats, negative counters, 16-digit counters, whitespace-formatted tuples
+    // - empty-string key "" (deduplicated as a real key, not unkeyed)
+    // - explicit null at field 14 (n=0) vs omitted field 14 (n=1), short tuples (<11), extra fields (15+), non-array element
+    const raw = `{
+      "version": 18,
+      "models": ["claude-x", "<synthetic>"],
+      "sessions": ["s"],
+      "files": {
+        "/home/me/.claude/projects/-app/gone-a.jsonl": {
+          "p": "claude",
+          "r": [
+            [${at},0,0,10,20,30,40,5,"a/b",0.0125,"standard",0,null,4,2,"extra"],
+            [${at + 1000},0,0,1e2,2.9,-5,1.5e1,0,"k\\"q\\\\s",1.2e-4,0,null,"turn_1",3.7,null],
+            [${at + 2000}, 0, 0, 7, 8, 9, 10, 1, "spaced", 0.5, 0],
+            [${at + 3000},0,0,1,2,3,4,0,"\\u00e9t\\u00e9",null,0],
+            [${at + 4000},0,0,5,6,7,8,0,"",0,0,0,null,1],
+            [${at + 5000},0,0,1000000000000000,0,0,0,0,"big-int",0,0],
+            [${at + 6000},1,0,999,999,999,999,999,"synthetic-drop",0,0],
+            [${at + 7000},0,0,1,2,3],
+            "not-a-tuple"
+          ],
+          "t": [
+            [${at + 8000},0,0,50,1,1,1,1,"a\\/b",0,0,0,null,2,3],
+            [${at + 9000},0,0,9,9,9,9,9,"",0,0]
+          ]
+        },
+        "/home/me/.claude/projects/-app/gone-b.jsonl": {
+          "p": "claude",
+          "r": [
+            [${at + 10000},0,0,200,0,0,0,0,"listed-drop",0,0],
+            [${at + 11000},0,0,300,0,0,0,0,"été",0,0]
+          ],
+          "t": []
+        },
+        "/home/me/.claude/projects/-app/listed.jsonl": {
+          "p": "claude",
+          "r": [
+            [${at + 12000},0,0,1,1,1,1,1,"listed-drop",0,0],
+            [${at + 13000},0,0,1,1,1,1,1,"\\u00e9t\\u00e9",0,0]
+          ],
+          "t": []
+        }
+      }
+    }`;
+
+    const compact = JSON.stringify(JSON.parse(raw));
+    const pretty = JSON.stringify(JSON.parse(raw), null, 2);
+    const opts = {
+      provider: "claude",
+      file: claudeCacheFile,
+      gap,
+      native: new Set(["listed"]),
+      rewrites: true,
+      hours: true,
+    };
+
+    const fromRaw = reduceScanCache(openScanCache(bytesOf(raw)), opts);
+    const fromCompact = reduceScanCache(openScanCache(bytesOf(compact)), opts);
+    const fromPretty = reduceScanCache(openScanCache(bytesOf(pretty)), opts);
+
+    // Compact (fast path), pretty (whitespace fallback), and raw (mixed escapes/sci) must agree exactly.
+    expect(fromRaw).toEqual(fromPretty);
+    expect(fromCompact).toEqual(fromPretty);
+
+    const modelRow = fromRaw.find((row) => row.model === "claude-x")!;
+    // Expected merged values for gone-a (gone-b's "listed-drop" and "été" are dropped by listed.jsonl;
+    // "a/b" & "a\/b" merge to max(u:50, c:20, w:30, w1h:4, o:40, r:5, n:3);
+    // "k\"q\\s" has u:100, c:2, w:0, w1h:3, o:15, r:0, n:0 (explicit null at field 14);
+    // "spaced" has u:7, c:8, w:9, o:10, r:1, n:1;
+    // "" & "" merge to max(u:9, c:9, w:9, w1h:1, o:9, r:9, n:1);
+    // "big-int" has u:1e15, n:1;
+    // "<synthetic>", short tuple, and non-array are skipped.)
+    expect(modelRow).toMatchObject({
+      u: 50 + 100 + 7 + 9 + 1_000_000_000_000_000,
+      c: 20 + 2 + 8 + 9,
+      w: 30 + 0 + 9 + 9,
+      w1h: 4 + 3 + 0 + 1,
+      o: 40 + 15 + 10 + 9,
+      r: 5 + 0 + 1 + 9,
+      n: 3 + 0 + 1 + 1 + 1,
+    });
+  });
+
+  it("deduplicates unkeyed copied Codex threads identically on compact and pretty JSON", () => {
+    const at = Date.UTC(2026, 10, 21, 9);
+    const codexFile = (path: string) => {
+      const match = /\/([^/]+)\/([^/]+)\.jsonl$/u.exec(path);
+      return match
+        ? { id: match[2]!, session: match[1]!, subagent: false, dir: "codex" }
+        : undefined;
+    };
+    const entries = {
+      "/codex/shared-thread/copy-1.jsonl": {
+        p: "codex",
+        r: [
+          [at, 0, 0, 10, 20, 0, 30, 0, null, 0, 0],
+          [at + 1000, 0, 0, 10, 20, 0, 30, 0, null, 0, 0],
+        ],
+        t: [],
+      },
+      "/codex/shared-thread/copy-2.jsonl": {
+        p: "codex",
+        r: [
+          [at, 0, 0, 10, 20, 0, 30, 0, null, 0, 0],
+          [at + 1000, 0, 0, 10, 20, 0, 30, 0, null, 0, 0],
+          [at + 2000, 0, 0, 5, 5, 0, 5, 0, null, 0, 0],
+        ],
+        t: [],
+      },
+    };
+    const opts = {
+      provider: "codex",
+      file: codexFile,
+      gap,
+      native: new Set<string>(),
+      hours: true,
+    };
+    const compact = reduceScanCache(openScanCache(bytesOf(JSON.stringify(cache(entries)))), opts);
+    const pretty = reduceScanCache(
+      openScanCache(bytesOf(JSON.stringify(cache(entries), null, 2))),
+      opts,
+    );
+    expect(compact).toEqual(pretty);
+    expect(compact.find((row) => row.model)).toMatchObject({ u: 25, c: 45, o: 65, n: 3 });
   });
 });

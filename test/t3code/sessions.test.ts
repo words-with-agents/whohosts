@@ -324,7 +324,7 @@ describe("t3code session queries", () => {
               },
             },
           ],
-        }),
+        }).replace("pullRequests", "pull\\u0052equests"),
       );
       insertThread.run(
         "t-pi",
@@ -661,5 +661,302 @@ describe("t3code session queries", () => {
       "cancelled",
     );
     expect(wakeKind("Please check the build")).toBeUndefined();
+  });
+
+  it("matches indexed and unindexed results for Pi null-file threads, multi-provider switches, parent Claude tie-breakers, compactions, and PR edge cases", () => {
+    const populate = (withIndexes: boolean) => {
+      const db = createStateDb();
+      if (withIndexes) {
+        db.exec(`
+          CREATE INDEX idx_pth_thread ON orchestration_v2_projection_provider_threads(thread_id);
+          CREATE INDEX idx_pth_provider ON orchestration_v2_projection_provider_threads(provider);
+          CREATE INDEX idx_pt_thread ON orchestration_v2_projection_provider_turns(thread_id);
+          CREATE INDEX idx_pt_pth ON orchestration_v2_projection_provider_turns(provider_thread_id);
+          CREATE INDEX idx_pt_attempt ON orchestration_v2_projection_provider_turns(run_attempt_id);
+          CREATE INDEX idx_ti_thread ON orchestration_v2_projection_turn_items(thread_id);
+          CREATE INDEX idx_ti_pth ON orchestration_v2_projection_turn_items(provider_thread_id);
+          CREATE INDEX idx_runs_thread ON orchestration_v2_projection_runs(thread_id);
+          CREATE INDEX idx_attempts_run ON orchestration_v2_projection_run_attempts(run_id);
+        `);
+      }
+      db.prepare(`INSERT INTO projection_projects VALUES (?, ?)`).run("p1", "/work/repo");
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insPth = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)`,
+      );
+      const insTurn = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insItem = db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?)`,
+      );
+      const insRun = db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?)`,
+      );
+      const insAtt = db.prepare(
+        `INSERT INTO orchestration_v2_projection_run_attempts VALUES (?, ?)`,
+      );
+      const insEvt = db.prepare(`INSERT INTO orchestration_events VALUES (?, ?, ?, ?, ?)`);
+
+      // Parent Claude thread with TWO provider threads sharing createdAt to test provider_thread_id DESC tie-breaker
+      insT.run(
+        "t-p",
+        "p1",
+        "claudeAgent",
+        "Parent",
+        "2026-03-01T08:00:00Z",
+        "2026-03-01T09:00:00Z",
+        "{}",
+      );
+      insPth.run(
+        "pth-p-1",
+        "t-p",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-01T08:00:00Z",
+          nativeThreadRef: { nativeId: "c-p-older", driver: "claudeAgent" },
+        }),
+      );
+      insPth.run(
+        "pth-p-2",
+        "t-p",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-01T08:00:00Z",
+          nativeThreadRef: { nativeId: "c-p-newer", driver: "claudeAgent" },
+        }),
+      );
+      // Subagent Claude thread whose usageThreadId must resolve to "c-p-newer"
+      insT.run(
+        "t-sub",
+        "p1",
+        "claudeAgent",
+        "Sub",
+        "2026-03-01T08:05:00Z",
+        "2026-03-01T09:00:00Z",
+        JSON.stringify({ lineage: { parentThreadId: "t-p", relationshipToParent: "subagent" } }),
+      );
+      insPth.run(
+        "pth-sub",
+        "t-sub",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-01T08:05:00Z",
+          nativeThreadRef: { nativeId: "c-sub", driver: "claudeAgent" },
+        }),
+      );
+      insItem.run("t-sub", "pth-sub", "turn-sub", "compaction", "{}");
+      insItem.run("t-p", "pth-p-2", "turn-p", "compaction", "{}");
+
+      // Multi-provider non-native thread (gemini + switched Pi thread) with Pi, non-Pi, and NULL provider_thread_id compactions
+      insT.run(
+        "t-gem",
+        "p1",
+        "gemini",
+        "Gem",
+        "2026-03-01T08:10:00Z",
+        "2026-03-01T09:00:00Z",
+        "{}",
+      );
+      insPth.run("pth-gem", "t-gem", "gemini", JSON.stringify({ driver: "gemini" }));
+      insPth.run(
+        "pth-gem-pi",
+        "t-gem",
+        "pi-inst",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/gem.jsonl", driver: "pi" } }),
+      );
+      insTurn.run(
+        "turn-gem",
+        "t-gem",
+        "pth-gem",
+        null,
+        "2026-03-01T08:11:00Z",
+        "2026-03-01T08:12:00Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 42 } }),
+      );
+      insItem.run("t-gem", "pth-gem", "turn-gem", "compaction", "{}");
+      insItem.run("t-gem", null, null, "compaction", "{}");
+      insItem.run("t-gem", "pth-gem-pi", null, "compaction", "{}"); // excluded as Pi compaction
+
+      // Pi thread with file=null and NO turns (must appear in piSessions, must NOT appear in titles/lineage, must be excluded from non-native titles/usage)
+      insT.run(
+        "t-pi-empty",
+        "p1",
+        "pi-inst",
+        "Pi Empty",
+        "2026-03-01T08:15:00Z",
+        "2026-03-01T09:00:00Z",
+        "{}",
+      );
+      insPth.run(
+        "pth-pi-empty",
+        "t-pi-empty",
+        "pi-inst",
+        JSON.stringify({ nativeThreadRef: { driver: "pi" } }),
+      );
+
+      // Pi thread with file=null on provider_thread, but a turn carrying nativeId
+      insT.run(
+        "t-pi-turn-only",
+        "p1",
+        "pi-inst",
+        "Pi Turn Only",
+        "2026-03-01T08:20:00Z",
+        "2026-03-01T09:00:00Z",
+        JSON.stringify({
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 50,
+              source: "agent",
+              linkedAt: "2026-03-01T08:25:00Z",
+              snapshot: {
+                state: "open",
+                syncedAt: "2026-03-01T08:26:00Z",
+                author: { login: "maxi" },
+              },
+            },
+          ],
+        }),
+      );
+      insPth.run(
+        "pth-pi-to",
+        "t-pi-turn-only",
+        "pi-inst",
+        JSON.stringify({ nativeThreadRef: { driver: "pi" } }),
+      );
+      insRun.run(
+        "run-pi-to",
+        "t-pi-turn-only",
+        "pi-inst",
+        1,
+        JSON.stringify({ startedAt: "2026-03-01T08:21:00Z", modelSelection: { model: "pi-m" } }),
+      );
+      insAtt.run("att-pi-to", "run-pi-to");
+      insTurn.run(
+        "turn-pi-to",
+        "t-pi-turn-only",
+        "pth-pi-to",
+        null, // no run_attempt_id -> forces PI_PULL_FILE fallback to pi_refs_rel!
+        "2026-03-01T08:22:00Z",
+        "2026-03-01T08:23:00Z",
+        "completed",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/from-turn.jsonl", driver: "pi" } }),
+      );
+
+      // Migrated PR thread with no runs -> falls back to orchestration_events
+      insT.run(
+        "t-mig",
+        "p1",
+        "gemini",
+        "Migrated",
+        "2026-03-01T08:30:00Z",
+        "2026-03-01T09:00:00Z",
+        JSON.stringify({
+          historyOrigin: "v1",
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 51,
+              source: "agent",
+              linkedAt: "2026-03-01T08:35:00Z",
+              snapshot: {
+                state: "open",
+                syncedAt: "2026-03-01T08:36:00Z",
+                author: { login: "maxi" },
+              },
+            },
+          ],
+        }),
+      );
+      insEvt.run(
+        "thread",
+        "t-mig",
+        "thread.created",
+        1,
+        JSON.stringify({ modelSelection: { model: "event-model" } }),
+      );
+      return db;
+    };
+
+    const unindexed = populate(false);
+    const indexed = populate(true);
+    try {
+      const scanCache = JSON.stringify([
+        { s: "c-p-newer", sub: 0, dir: "-work-repo", day: "2026-03-01", start: 1 },
+      ]);
+      const usageParams = { $since: "2026-03-01T00:00:00Z", $scanCache: scanCache, $native: "[]" };
+      const pullParams = { $since: "2026-03-01T00:00:00Z", $github: "[]" };
+
+      const uUnidx = unindexed.prepare(sessions.queries.usage).all(usageParams);
+      const uIdx = indexed.prepare(sessions.queries.usage).all(usageParams);
+      expect(uIdx).toEqual(uUnidx);
+
+      // Verify parent tie-breaker picked c-p-newer, gone_sessions & known compactions, and non-native compactions (2 = 1 gem + 1 null, excluding Pi)
+      expect(uIdx.find((r) => r.kind === "thread" && r.provider === "gemini")?.compactions).toBe(2);
+      expect(uIdx.find((r) => r.kind === "thread" && r.threadId === "c-p-newer")?.compactions).toBe(
+        1,
+      );
+      expect(uIdx.find((r) => r.kind === "thread" && r.subagent === 1)?.compactions).toBe(1);
+      expect(uIdx.some((r) => r.provider === "pi-inst")).toBe(false);
+
+      const tUnidx = unindexed.prepare(sessions.queries.titles).all();
+      const tIdx = indexed.prepare(sessions.queries.titles).all();
+      expect(tIdx).toEqual(tUnidx);
+      expect(tIdx.some((r) => r.id === "t-pi-empty")).toBe(false);
+      expect(tIdx.some((r) => r.provider === "pi" && r.id === "/pi/from-turn.jsonl")).toBe(true);
+
+      const lUnidx = unindexed.prepare(sessions.queries.lineage).all();
+      const lIdx = indexed.prepare(sessions.queries.lineage).all();
+      expect(lIdx).toEqual(lUnidx);
+      expect(lIdx.some((r) => r.thread === "t-pi-empty")).toBe(false);
+      expect(lIdx.some((r) => r.provider === "pi" && r.id === "/pi/from-turn.jsonl")).toBe(true);
+
+      const pUnidx = unindexed.prepare(sessions.queries.pulls).all(pullParams);
+      const pIdx = indexed.prepare(sessions.queries.pulls).all(pullParams);
+      expect(pIdx).toEqual(pUnidx);
+      expect(pIdx).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ provider: "pi", model: "pi-m", native: "/pi/from-turn.jsonl" }),
+          expect.objectContaining({ provider: "gemini", model: "event-model", native: "t-mig" }),
+        ]),
+      );
+
+      // Verify EXPLAIN QUERY PLAN contains no correlated full SCAN on provider_threads or provider_turns
+      for (const [sql, params] of [
+        [sessions.queries.usage, usageParams],
+        [sessions.queries.pulls, pullParams],
+        [sessions.queries.titles, null],
+        [sessions.queries.lineage, null],
+      ] as const) {
+        const plan = (
+          params
+            ? indexed.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(params)
+            : indexed.prepare(`EXPLAIN QUERY PLAN ${sql}`).all()
+        ) as { id: number; parent: number; detail: string }[];
+        if (sql === sessions.queries.pulls) {
+          expect(plan.map((row) => row.detail)).toContainEqual(
+            expect.stringMatching(/SEARCH pi_refs_rel .*\(id=\?\)/u),
+          );
+        }
+        const byId = new Map(plan.map((row) => [row.id, row]));
+        for (const row of plan) {
+          const parent = byId.get(row.parent);
+          if (parent?.detail.startsWith("CORRELATED")) {
+            expect(row.detail).not.toMatch(
+              /\bSCAN (?:orchestration_v2_projection_provider_threads|orchestration_v2_projection_provider_turns|pth|pt|pi)\b/u,
+            );
+          }
+        }
+      }
+    } finally {
+      unindexed.close();
+      indexed.close();
+    }
   });
 });
