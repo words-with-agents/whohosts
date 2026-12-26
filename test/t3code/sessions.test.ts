@@ -959,4 +959,312 @@ describe("t3code session queries", () => {
       indexed.close();
     }
   });
+
+  it("piSessionsQuery attributes compactions across multi-file, null-turn, empty, legacy, and escaped Pi threads without correlated compaction scans", () => {
+    const populate = (indexMode: "none" | "thread" | "thread_and_type") => {
+      const db = createStateDb();
+      db.exec(`
+        CREATE INDEX idx_pth_thread ON orchestration_v2_projection_provider_threads(thread_id);
+        CREATE INDEX idx_pt_pth ON orchestration_v2_projection_provider_turns(provider_thread_id);
+      `);
+      if (indexMode === "thread" || indexMode === "thread_and_type") {
+        db.exec(`CREATE INDEX idx_ti_thread ON orchestration_v2_projection_turn_items(thread_id);`);
+      }
+      if (indexMode === "thread_and_type") {
+        db.exec(`CREATE INDEX idx_ti_type ON orchestration_v2_projection_turn_items(type);`);
+      }
+
+      db.prepare(`INSERT INTO projection_projects VALUES (?, ?)`).run("p1", "/work/pi");
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insPth = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)`,
+      );
+      const insTurn = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insItem = db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?)`,
+      );
+
+      // 1. Multi-file Pi thread: pth.file = /pi/a.jsonl, plus a turn on /pi/b.jsonl (older than $since)
+      insT.run(
+        "t-multi",
+        "p1",
+        "pi-inst",
+        "Multi",
+        "2026-03-01T08:00:00Z",
+        "2026-03-02T09:00:00Z",
+        JSON.stringify({ modelSelection: { model: "pi-m" } }),
+      );
+      insPth.run(
+        "pth-multi",
+        "t-multi",
+        "pi-inst",
+        JSON.stringify({
+          createdAt: "2026-03-01T08:00:00Z",
+          nativeThreadRef: { nativeId: "/pi/a.jsonl", driver: "pi" },
+        }),
+      );
+      insTurn.run(
+        "turn-a",
+        "t-multi",
+        "pth-multi",
+        null,
+        "2026-03-02T08:00:00Z",
+        "2026-03-02T08:01:00Z",
+        "completed",
+        JSON.stringify({
+          nativeThreadRef: { nativeId: "/pi/a.jsonl", driver: "pi" },
+          tokenUsage: { inputTokens: 10, outputTokens: 2 },
+        }),
+      );
+      insTurn.run(
+        "turn-b-old",
+        "t-multi",
+        "pth-multi",
+        null,
+        "2026-02-28T08:00:00Z",
+        "2026-02-28T08:01:00Z",
+        "completed",
+        JSON.stringify({
+          nativeThreadRef: { nativeId: "/pi/b.jsonl", driver: "pi" },
+          tokenUsage: { inputTokens: 20, outputTokens: 4 },
+        }),
+      );
+      // Owner turn matches /pi/a.jsonl (2 compactions) and /pi/b.jsonl (1 compaction)
+      insItem.run("t-multi", "pth-multi", "turn-a", "compaction", "{}");
+      insItem.run("t-multi", "pth-multi", "turn-a", "compaction", "{}");
+      insItem.run("t-multi", "pth-multi", "turn-b-old", "compaction", "{}");
+      // Null provider_turn_id with item nativeId -> attributes to /pi/b.jsonl (+1 = 2)
+      insItem.run(
+        "t-multi",
+        "pth-multi",
+        null,
+        "compaction",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/b.jsonl" } }),
+      );
+      // Owner turn belongs to a different provider_thread_id -> falls back to item nativeId (/pi/a.jsonl, +1 = 3)
+      insTurn.run(
+        "turn-foreign-owner",
+        "t-claude",
+        "pth-claude",
+        null,
+        "2026-03-02T08:00:00Z",
+        "2026-03-02T08:01:00Z",
+        "completed",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/b.jsonl" } }),
+      );
+      insItem.run(
+        "t-multi",
+        "pth-multi",
+        "turn-foreign-owner",
+        "compaction",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/a.jsonl" } }),
+      );
+      // Null provider_turn_id without nativeId -> unscoped, dropped because multi-file (rc.n = 2)
+      insItem.run("t-multi", "pth-multi", null, "compaction", "{}");
+      // Unrelated file and wrong thread_id -> dropped
+      insItem.run(
+        "t-multi",
+        "pth-multi",
+        null,
+        "compaction",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/other.jsonl" } }),
+      );
+      insItem.run("t-other-thread", "pth-multi", "turn-a", "compaction", "{}");
+      // Non-compaction turn item -> ignored
+      insItem.run("t-multi", "pth-multi", "turn-a", "message", "{}");
+
+      // 2. Single-file Pi thread (unicode-escaped driver) with scoped + unscoped + foreign-file compactions
+      insT.run(
+        "t-single",
+        "p1",
+        "pi-inst",
+        "Single",
+        "2026-03-01T08:10:00Z",
+        "2026-03-02T09:00:00Z",
+        "{}",
+      );
+      insPth.run(
+        "pth-single",
+        "t-single",
+        "pi-inst",
+        JSON.stringify({
+          createdAt: "2026-03-01T08:10:00Z",
+          nativeThreadRef: { nativeId: "/pi/single.jsonl", driver: "pi" },
+        }).replace('"pi"', '"\\u0070i"'),
+      );
+      insItem.run(
+        "t-single",
+        "pth-single",
+        null,
+        "compaction",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/single.jsonl" } }),
+      );
+      insItem.run("t-single", "pth-single", null, "compaction", "{}");
+      insItem.run("t-single", "pth-single", "missing-turn", "compaction", "{}");
+      // Different explicit file is NOT counted even on single-file thread
+      insItem.run(
+        "t-single",
+        "pth-single",
+        null,
+        "compaction",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/mismatch.jsonl" } }),
+      );
+
+      // 3. Empty Pi thread (null file, 0 turns, rc.n = 1)
+      insT.run(
+        "t-empty",
+        "p1",
+        "pi-inst",
+        "Empty",
+        "2026-03-01T08:20:00Z",
+        "2026-03-02T09:00:00Z",
+        "{}",
+      );
+      insPth.run(
+        "pth-empty",
+        "t-empty",
+        "pi-inst",
+        JSON.stringify({ createdAt: "2026-03-01T08:20:00Z", nativeThreadRef: { driver: "pi" } }),
+      );
+      insItem.run("t-empty", "pth-empty", null, "compaction", "{}");
+      // Explicit file must NOT match ref.file IS NULL
+      insItem.run(
+        "t-empty",
+        "pth-empty",
+        null,
+        "compaction",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/orphan.jsonl" } }),
+      );
+
+      // 4. Legacy Pi thread (provider = 'pi', payload_json = null) and Pi default_provider with no provider_threads row
+      insT.run(
+        "t-legacy",
+        "p1",
+        "pi",
+        "Legacy",
+        "2026-03-01T08:30:00Z",
+        "2026-03-02T09:00:00Z",
+        "{}",
+      );
+      insPth.run("pth-legacy", "t-legacy", "pi", null);
+      insItem.run("t-legacy", "pth-legacy", null, "compaction", "{}");
+
+      insT.run("t-bare", "p1", "pi", "Bare", "2026-03-01T08:40:00Z", "2026-03-02T09:00:00Z", "{}");
+      insItem.run("t-bare", null, null, "compaction", "{}");
+
+      // 5. Non-Pi threads with compactions (must not appear, including provider='pi' overridden by driver='claudeAgent')
+      insT.run(
+        "t-claude",
+        "p1",
+        "claudeAgent",
+        "Claude",
+        "2026-03-01T08:50:00Z",
+        "2026-03-02T09:00:00Z",
+        "{}",
+      );
+      insPth.run(
+        "pth-claude",
+        "t-claude",
+        "claudeAgent",
+        JSON.stringify({ nativeThreadRef: { nativeId: "c-1", driver: "claudeAgent" } }),
+      );
+      insItem.run("t-claude", "pth-claude", null, "compaction", "{}");
+
+      insT.run(
+        "t-pi-overridden",
+        "p1",
+        "claudeAgent",
+        "Overridden",
+        "2026-03-01T08:55:00Z",
+        "2026-03-02T09:00:00Z",
+        "{}",
+      );
+      insPth.run(
+        "pth-pi-overridden",
+        "t-pi-overridden",
+        "pi",
+        JSON.stringify({ nativeThreadRef: { nativeId: "c-2", driver: "claudeAgent" } }),
+      );
+      insItem.run("t-pi-overridden", "pth-pi-overridden", null, "compaction", "{}");
+
+      return db;
+    };
+
+    const params = { $since: "2026-03-01T00:00:00Z" };
+    const noneDb = populate("none");
+    const threadDb = populate("thread");
+    const bothDb = populate("thread_and_type");
+    try {
+      const noneRows = noneDb.prepare(sessions.queries.piSessions).all(params);
+      const threadRows = threadDb.prepare(sessions.queries.piSessions).all(params);
+      const bothRows = bothDb.prepare(sessions.queries.piSessions).all(params);
+
+      expect(threadRows).toEqual(noneRows);
+      expect(bothRows).toEqual(noneRows);
+
+      const threadSummary = bothRows
+        .filter((r) => r.kind === "thread")
+        .map((r) => ({
+          app: r.app,
+          file: r.file,
+          compactions: r.compactions,
+          providerThread: r.providerThread,
+        }));
+      expect(threadSummary).toEqual([
+        { app: "t-multi", file: "/pi/a.jsonl", compactions: 3, providerThread: "pth-multi" },
+        { app: "t-multi", file: "/pi/b.jsonl", compactions: 2, providerThread: "pth-multi" },
+        { app: "t-single", file: "/pi/single.jsonl", compactions: 3, providerThread: "pth-single" },
+        { app: "t-empty", file: null, compactions: 1, providerThread: "pth-empty" },
+        { app: "t-legacy", file: null, compactions: 1, providerThread: "pth-legacy" },
+        { app: "t-bare", file: null, compactions: 0, providerThread: null },
+      ]);
+
+      // $since filters out turn-b-old while keeping turn-a
+      const turnRows = bothRows.filter((r) => r.kind === "turn");
+      expect(turnRows).toEqual([
+        expect.objectContaining({
+          app: "t-multi",
+          file: "/pi/a.jsonl",
+          input: 10,
+          output: 2,
+          providerThread: "pth-multi",
+        }),
+      ]);
+
+      // Verify EXPLAIN QUERY PLAN: no correlated subqueries on turn_items or pi_refs, and idx_ti_thread wins over idx_ti_type
+      for (const [mode, db] of [
+        ["none", noneDb],
+        ["thread", threadDb],
+        ["thread_and_type", bothDb],
+      ] as const) {
+        const plan = db
+          .prepare(`EXPLAIN QUERY PLAN ${sessions.queries.piSessions}`)
+          .all(params) as { id: number; parent: number; detail: string }[];
+        const byId = new Map(plan.map((row) => [row.id, row]));
+        for (const row of plan) {
+          const parent = byId.get(row.parent);
+          if (parent?.detail.startsWith("CORRELATED")) {
+            expect(row.detail).not.toMatch(
+              /\b(?:orchestration_v2_projection_turn_items|ti|pi_refs|other)\b/u,
+            );
+          }
+        }
+        if (mode === "thread_and_type") {
+          const details = plan.map((r) => r.detail);
+          expect(details).toContainEqual(
+            expect.stringMatching(/SEARCH ti USING INDEX idx_ti_thread/u),
+          );
+          expect(details).not.toContainEqual(expect.stringMatching(/idx_ti_type/u));
+        }
+      }
+    } finally {
+      noneDb.close();
+      threadDb.close();
+      bothDb.close();
+    }
+  });
 });
