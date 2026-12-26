@@ -1,4 +1,4 @@
-import { cachedColumns } from "./cache.ts";
+import { cachedColumns, type ScanCacheRow } from "./cache.ts";
 
 // The SQL that reads T3 Code's state database (`stateDb`) and the bind parameters it takes
 // (`$since`, `$scanCache`, `$native`, `$github`). Provider ids are T3's own; `providers` maps them
@@ -54,11 +54,7 @@ WHERE provider_name = '${CLAUDE}' AND json_valid(resume_cursor_json)`;
 const FOLDER = (path: string) =>
   ["/", ".", "_", " "].reduce((sql, char) => `replace(${sql}, '${char}', '-')`, path);
 
-// The scan cache's rows for the Claude sessions no listed transcript counts (`cache.ts`).
-// The Claude provider threads whose transcript this scan did not list, with their T3 thread's
-// project and lineage. `known` supplies metadata for cache-backed sessions, and `gone_sessions`
-// supplies the sessions SQLite alone fills in. Use the T3 thread's model only for its current provider.
-const CLAUDE_CTES = `pth_parsed AS MATERIALIZED (SELECT pth.provider_thread_id, pth.thread_id,
+const USAGE_SHARED_CTES = `pth_parsed AS MATERIALIZED (SELECT pth.provider_thread_id, pth.thread_id,
   pth.provider, ${providerDriver("pth")} AS driver, ${NATIVE_ID} AS native_id,
   json_extract(pth.payload_json, '$.createdAt') AS pth_created
 FROM orchestration_v2_projection_provider_threads pth),
@@ -80,7 +76,13 @@ WHERE cp.provider_thread_id IS NULL
     SELECT provider_thread_id FROM pth_parsed
     WHERE driver = 'pi' AND provider_thread_id IS NOT NULL
   )
-GROUP BY cp.thread_id),
+GROUP BY cp.thread_id)`;
+
+// The scan cache's rows for the Claude sessions no listed transcript counts (`cache.ts`).
+// The Claude provider threads whose transcript this scan did not list, with their T3 thread's
+// project and lineage. `known` supplies metadata for cache-backed sessions, and `gone_sessions`
+// supplies the sessions SQLite alone fills in. Use the T3 thread's model only for its current provider.
+const CLAUDE_CTES = `${USAGE_SHARED_CTES},
 cached AS MATERIALIZED (SELECT ${cachedColumns(["s", "sub", "dir", "day", "start", "model", "u", "c", "w", "w1h", "rw", "o", "r", "n", "hour", "a"])}
 FROM json_each($scanCache)),
 claude AS MATERIALIZED (SELECT pth.native_id AS id, pth.provider_thread_id, pth.thread_id, pth.provider,
@@ -173,6 +175,258 @@ SELECT CASE WHEN start THEN 'thread' WHEN hour IS NOT NULL THEN 'hour' ELSE 'cac
   u, c, w, o, r, CASE WHEN start AND NOT sub THEN compactions END, w1h, rw, n, driven, NULL, NULL, NULL, hour, a,
   usageThreadId
 FROM filled`;
+
+/**
+ * Base usage query without `$scanCache`: binds only `$since` and `$native`. Returns non-native
+ * usage rows plus compact Claude turn/session and metadata rows (`meta_claude_turn`, `meta_gone`,
+ * `meta_known`, `meta_resumed`, `meta_folder`) for `joinUsage` to join with reduced scan-cache rows
+ * in JavaScript without passing `$scanCache` through SQLite `json_each`.
+ */
+export const usageBaseQuery = `WITH ${USAGE_SHARED_CTES},
+claude_base AS MATERIALIZED (SELECT pth.native_id AS id, pth.provider_thread_id, pth.thread_id,
+  pth.provider, coalesce(pth.pth_created, t.created_at) AS created,
+  CASE WHEN t.default_provider = pth.provider
+    THEN json_extract(t.payload_json, '$.modelSelection.model') END AS model,
+  coalesce(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+  ${SUBAGENT_PARENT_ID} IS NOT NULL AS subagent,
+  coalesce(pc.native_id, pth.native_id) AS usageThreadId,
+  coalesce(cp.n, 0) AS compactions
+FROM pth_parsed pth
+JOIN orchestration_v2_projection_threads t ON t.thread_id = pth.thread_id
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+LEFT JOIN parent_claude pc ON pc.thread_id = ${SUBAGENT_PARENT_ID}
+LEFT JOIN compactions_by_pth cp ON cp.thread_id = pth.thread_id
+  AND cp.provider_thread_id = pth.provider_thread_id
+WHERE pth.provider = '${CLAUDE}' AND pth.native_id IS NOT NULL
+  AND pth.native_id NOT IN (SELECT value FROM json_each($native)))
+SELECT 'turn' AS kind, pth.provider AS provider,
+  coalesce(pt.completed_at, pt.started_at) AS at, ${THREAD},
+  ${USAGE("inputTokens")} AS input, ${USAGE("cachedInputTokens")} AS cacheRead,
+  ${USAGE("cacheCreationTokens")} AS cacheWrite, ${USAGE("outputTokens")} AS output,
+  ${USAGE("reasoningTokens")} AS reasoning, NULL AS compactions,
+  pt.started_at AS startedAt, pt.completed_at AS completedAt, pt.status AS status,
+  ${THREAD_ID} AS threadId, NULL AS metaKey
+FROM orchestration_v2_projection_threads t
+CROSS JOIN orchestration_v2_projection_provider_turns pt ON pt.thread_id = t.thread_id
+JOIN pth_parsed pth ON pth.provider_thread_id = pt.provider_thread_id
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND pth.provider NOT IN (${NATIVE_LIST})
+  AND pth.driver != 'pi'
+  AND coalesce(pt.completed_at, pt.started_at) >= $since
+UNION ALL
+SELECT 'thread', t.default_provider, t.created_at, ${THREAD},
+  NULL, NULL, NULL, NULL, NULL, coalesce(npc.n, 0), NULL, NULL, NULL, NULL, NULL
+FROM orchestration_v2_projection_threads t
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+LEFT JOIN pi_thread_keys pik ON pik.thread_id = t.thread_id AND pik.provider = t.default_provider
+LEFT JOIN non_pi_compactions npc ON npc.thread_id = t.thread_id
+WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND t.created_at >= $since AND pik.thread_id IS NULL
+UNION ALL
+SELECT 'meta_claude_turn', g.provider, coalesce(pt.completed_at, pt.started_at),
+  g.model, g.cwd, g.subagent,
+  ${USAGE("inputTokens")}, ${USAGE("cachedInputTokens")}, ${USAGE("cacheCreationTokens")},
+  ${USAGE("outputTokens")}, ${USAGE("reasoningTokens")}, NULL,
+  pt.started_at, pt.completed_at, pt.status, g.usageThreadId, g.id
+FROM claude_base g
+CROSS JOIN orchestration_v2_projection_provider_turns pt ON pt.provider_thread_id = g.provider_thread_id
+WHERE coalesce(pt.completed_at, pt.started_at) >= $since
+UNION ALL
+SELECT 'meta_gone', g.provider, g.created, g.model, g.cwd, g.subagent,
+  NULL, NULL, NULL, NULL, NULL, g.total_compactions, NULL, NULL, NULL, NULL, g.id
+FROM (SELECT c.*,
+  row_number() OVER (PARTITION BY c.id ORDER BY c.created, c.provider_thread_id) AS first_row,
+  sum(c.compactions) OVER (PARTITION BY c.id) AS total_compactions
+FROM claude_base c) g
+WHERE g.first_row = 1 AND g.created >= $since
+UNION ALL
+SELECT 'meta_known', NULL, NULL, NULL, min(c.cwd), max(c.subagent),
+  NULL, NULL, NULL, NULL, NULL, sum(c.compactions), NULL, NULL, NULL,
+  min(CASE WHEN c.usageThreadId != c.id THEN c.usageThreadId END), c.id
+FROM claude_base c
+GROUP BY c.id
+UNION ALL
+SELECT 'meta_resumed', NULL, NULL, NULL, min(json_extract(runtime_payload_json, '$.cwd')), NULL,
+  NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, id
+FROM (${RESUMED_SESSIONS} AND json_valid(runtime_payload_json))
+WHERE id IS NOT NULL
+GROUP BY id
+UNION ALL
+SELECT 'meta_folder', NULL, NULL, NULL, min(root), NULL,
+  NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ${FOLDER("root")}
+FROM (SELECT workspace_root AS root FROM projection_projects
+  UNION SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads)
+WHERE root IS NOT NULL
+GROUP BY ${FOLDER("root")}`;
+
+interface KnownClaude {
+  readonly cwd: string | null;
+  readonly subagent: number;
+  readonly parentNativeId: string | null;
+  readonly compactions: number;
+}
+
+const scalar = (value: unknown): string | number | null =>
+  typeof value === "string" || typeof value === "number" ? value : null;
+
+/**
+ * Joins rows returned by `usageBaseQuery` with reduced scan-cache rows (`reduceScanCache`) in
+ * JavaScript, producing the same multiset of usage rows as `usageQuery`.
+ */
+export const joinUsage = (
+  rows: readonly Readonly<Record<string, unknown>>[],
+  sinceMs: number,
+  scanCacheRows: unknown,
+): Record<string, string | number | null>[] => {
+  const cacheRows: readonly ScanCacheRow[] = Array.isArray(scanCacheRows)
+    ? (scanCacheRows as readonly ScanCacheRow[])
+    : [];
+  const sinceDay = new Date(sinceMs).toISOString().slice(0, 10);
+  const hasMainCache = new Set<string>();
+  for (let i = 0; i < cacheRows.length; i += 1) {
+    const row = cacheRows[i]!;
+    if (row.sub === 0 && typeof row.s === "string") hasMainCache.add(row.s);
+  }
+
+  const out: Record<string, string | number | null>[] = [];
+  const known = new Map<string, KnownClaude>();
+  const resumed = new Map<string, string | null>();
+  const folders = new Map<string, string | null>();
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const kind = row.kind;
+    if (kind === "turn" || kind === "thread") {
+      out.push({
+        kind,
+        provider: scalar(row.provider),
+        at: scalar(row.at),
+        model: scalar(row.model),
+        cwd: scalar(row.cwd),
+        subagent: scalar(row.subagent),
+        input: scalar(row.input),
+        cacheRead: scalar(row.cacheRead),
+        cacheWrite: scalar(row.cacheWrite),
+        output: scalar(row.output),
+        reasoning: scalar(row.reasoning),
+        compactions: scalar(row.compactions),
+        cacheWrite1h: null,
+        cacheRewrite: null,
+        requests: null,
+        driven: 1,
+        startedAt: scalar(row.startedAt),
+        completedAt: scalar(row.completedAt),
+        status: scalar(row.status),
+        hour: null,
+        active: null,
+        threadId: scalar(row.threadId),
+      });
+    } else if (kind === "meta_claude_turn") {
+      const cached = typeof row.metaKey === "string" && hasMainCache.has(row.metaKey);
+      out.push({
+        kind: cached ? "activity" : "turn",
+        provider: scalar(row.provider),
+        at: scalar(row.at),
+        model: scalar(row.model),
+        cwd: scalar(row.cwd),
+        subagent: scalar(row.subagent),
+        input: cached ? null : scalar(row.input),
+        cacheRead: cached ? null : scalar(row.cacheRead),
+        cacheWrite: cached ? null : scalar(row.cacheWrite),
+        output: cached ? null : scalar(row.output),
+        reasoning: cached ? null : scalar(row.reasoning),
+        compactions: null,
+        cacheWrite1h: null,
+        cacheRewrite: null,
+        requests: null,
+        driven: 1,
+        startedAt: scalar(row.startedAt),
+        completedAt: scalar(row.completedAt),
+        status: scalar(row.status),
+        hour: null,
+        active: null,
+        threadId: scalar(row.threadId),
+      });
+    } else if (kind === "meta_gone") {
+      if (typeof row.metaKey === "string" && hasMainCache.has(row.metaKey)) continue;
+      out.push({
+        kind: "thread",
+        provider: scalar(row.provider),
+        at: scalar(row.at),
+        model: scalar(row.model),
+        cwd: scalar(row.cwd),
+        subagent: scalar(row.subagent),
+        input: null,
+        cacheRead: null,
+        cacheWrite: null,
+        output: null,
+        reasoning: null,
+        compactions: scalar(row.compactions),
+        cacheWrite1h: null,
+        cacheRewrite: null,
+        requests: null,
+        driven: 1,
+        startedAt: null,
+        completedAt: null,
+        status: null,
+        hour: null,
+        active: null,
+        threadId: null,
+      });
+    } else if (kind === "meta_known") {
+      if (typeof row.metaKey !== "string") continue;
+      known.set(row.metaKey, {
+        cwd: typeof row.cwd === "string" ? row.cwd : null,
+        subagent: typeof row.subagent === "number" ? row.subagent : 0,
+        parentNativeId: typeof row.threadId === "string" ? row.threadId : null,
+        compactions: typeof row.compactions === "number" ? row.compactions : 0,
+      });
+    } else if (kind === "meta_resumed") {
+      if (typeof row.metaKey !== "string") continue;
+      resumed.set(row.metaKey, typeof row.cwd === "string" ? row.cwd : null);
+    } else if (kind === "meta_folder") {
+      if (typeof row.metaKey !== "string") continue;
+      folders.set(row.metaKey, typeof row.cwd === "string" ? row.cwd : null);
+    }
+  }
+
+  for (let i = 0; i < cacheRows.length; i += 1) {
+    const row = cacheRows[i]!;
+    if (typeof row.day !== "string" || row.day < sinceDay) continue;
+    const knownMeta = known.get(row.s);
+    const hasResumed = resumed.has(row.s);
+    const resumedCwd = hasResumed ? resumed.get(row.s)! : null;
+    const folderCwd = folders.get(row.dir) ?? null;
+    const driven = knownMeta !== undefined || hasResumed ? 1 : 0;
+    const cwd = knownMeta?.cwd ?? resumedCwd ?? folderCwd;
+    const subagent = row.sub || (knownMeta?.subagent ?? 0) ? 1 : 0;
+    out.push({
+      kind: row.start ? "thread" : row.hour != null ? "hour" : "cached",
+      provider: CLAUDE,
+      at: row.day,
+      model: row.model ?? null,
+      cwd,
+      subagent,
+      input: row.u ?? null,
+      cacheRead: row.c ?? null,
+      cacheWrite: row.w ?? null,
+      output: row.o ?? null,
+      reasoning: row.r ?? null,
+      compactions: row.start && !row.sub ? (knownMeta?.compactions ?? null) : null,
+      cacheWrite1h: row.w1h ?? null,
+      cacheRewrite: row.rw ?? null,
+      requests: row.n ?? null,
+      driven,
+      startedAt: null,
+      completedAt: null,
+      status: null,
+      hour: row.hour ?? null,
+      active: row.a ?? null,
+      threadId: knownMeta?.parentNativeId ?? row.s,
+    });
+  }
+
+  return out;
+};
 
 const piTurnFile = `coalesce(${nativeId("pt")}, pth.file)`;
 export const PI_REFS = `pi_threads AS MATERIALIZED (

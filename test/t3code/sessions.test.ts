@@ -1,6 +1,9 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vite-plus/test";
-import { t3codeAdapter } from "../../src/t3code/index.ts";
+import { joinUsage, t3codeAdapter, usageBaseQuery } from "../../src/t3code/index.ts";
 
 const sessions = t3codeAdapter.sessions!;
 
@@ -1265,6 +1268,513 @@ describe("t3code session queries", () => {
       noneDb.close();
       threadDb.close();
       bothDb.close();
+    }
+  });
+
+  it("usageBaseQuery + joinUsage matches usageQuery row-for-row across all row kinds, edge cases, and active-WAL DBs", () => {
+    const USAGE_KEYS = [
+      "active",
+      "at",
+      "cacheRead",
+      "cacheRewrite",
+      "cacheWrite",
+      "cacheWrite1h",
+      "compactions",
+      "completedAt",
+      "cwd",
+      "driven",
+      "hour",
+      "input",
+      "kind",
+      "model",
+      "output",
+      "provider",
+      "reasoning",
+      "requests",
+      "startedAt",
+      "status",
+      "subagent",
+      "threadId",
+    ];
+    const normalize = (rows: readonly Record<string, unknown>[]) =>
+      rows
+        .map((row) => {
+          expect(Object.keys(row).sort()).toEqual(USAGE_KEYS);
+          return JSON.stringify(USAGE_KEYS.map((key) => row[key] ?? null));
+        })
+        .sort();
+
+    expect(sessions.queries.usageBase).toBe(usageBaseQuery);
+    expect(sessions.joinUsage).toBe(joinUsage);
+    expect(usageBaseQuery).not.toContain("$scanCache");
+
+    const populate = (db: DatabaseSync) => {
+      db.exec(`
+        CREATE INDEX idx_pth_thread ON orchestration_v2_projection_provider_threads(thread_id);
+        CREATE INDEX idx_pt_thread ON orchestration_v2_projection_provider_turns(thread_id);
+        CREATE INDEX idx_pt_pth ON orchestration_v2_projection_provider_turns(provider_thread_id);
+        CREATE INDEX idx_ti_type ON orchestration_v2_projection_turn_items(type, thread_id, provider_thread_id);
+      `);
+      const insProj = db.prepare(`INSERT INTO projection_projects VALUES (?, ?)`);
+      insProj.run("p-main", "/work/app.v2");
+      insProj.run("p-other", "/work/my repo_1");
+      insProj.run("p-tie-b", "/work/b_dir");
+      insProj.run("p-tie-a", "/work/a.dir");
+
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insPth = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)`,
+      );
+      const insTurn = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insItem = db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?)`,
+      );
+      const insRt = db.prepare(`INSERT INTO provider_session_runtime VALUES (?, ?, ?, ?)`);
+
+      // 1. Non-native thread (gemini) + subagent + Pi-switched compaction exclusion
+      insT.run(
+        "t-gem",
+        "p-main",
+        "gemini",
+        "Gemini",
+        "2026-03-05T00:00:00.000Z",
+        "2026-03-05T01:00:00.000Z",
+        JSON.stringify({ modelSelection: { model: "gemini-pro" } }),
+      );
+      insT.run(
+        "t-gem-sub",
+        "p-main",
+        "gemini",
+        "Gemini Sub",
+        "2026-03-05T00:10:00.000Z",
+        "2026-03-05T01:00:00.000Z",
+        JSON.stringify({
+          modelSelection: { model: "gemini-flash" },
+          worktreePath: "/work/wt_gem",
+          lineage: { parentThreadId: "t-gem", relationshipToParent: "subagent" },
+        }),
+      );
+      insPth.run("pth-gem", "t-gem", "gemini", JSON.stringify({ driver: "gemini" }));
+      insPth.run("pth-gem-sub", "t-gem-sub", "gemini", JSON.stringify({ driver: "gemini" }));
+      insPth.run(
+        "pth-gem-pi",
+        "t-gem",
+        "pi-inst",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/g.jsonl", driver: "pi" } }),
+      );
+      insTurn.run(
+        "turn-gem-1",
+        "t-gem",
+        "pth-gem",
+        null,
+        "2026-03-05T00:01:00.000Z",
+        "2026-03-05T00:02:00.000Z",
+        "completed",
+        JSON.stringify({
+          turnTokenUsage: {
+            inputTokens: 100,
+            cachedInputTokens: 20,
+            cacheCreationTokens: 5,
+            outputTokens: 40,
+            reasoningTokens: 10,
+          },
+        }),
+      );
+      insTurn.run(
+        "turn-gem-sub",
+        "t-gem-sub",
+        "pth-gem-sub",
+        null,
+        "2026-03-05T00:11:00.000Z",
+        null,
+        "interrupted",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 30, outputTokens: 12 } }),
+      );
+      insItem.run("t-gem", "pth-gem", "turn-gem-1", "compaction", "{}");
+      insItem.run("t-gem", null, null, "compaction", "{}");
+      insItem.run("t-gem", "pth-gem-pi", null, "compaction", "{}");
+
+      // 2. Claude parent with main cache (sub=0) -> turns become activity, meta_gone suppressed
+      insT.run(
+        "t-c-parent",
+        "p-main",
+        "claudeAgent",
+        "Claude Parent",
+        "2026-03-05T02:00:00.000Z",
+        "2026-03-05T03:00:00.000Z",
+        JSON.stringify({ modelSelection: { model: "claude-opus" } }),
+      );
+      insPth.run(
+        "pth-c-parent",
+        "t-c-parent",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T02:00:00.000Z",
+          nativeThreadRef: { nativeId: "c-parent", driver: "claudeAgent" },
+        }),
+      );
+      insTurn.run(
+        "turn-c-parent",
+        "t-c-parent",
+        "pth-c-parent",
+        null,
+        "2026-03-05T02:01:00.000Z",
+        "2026-03-05T02:02:00.000Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 200, outputTokens: 50 } }),
+      );
+      insItem.run("t-c-parent", "pth-c-parent", "turn-c-parent", "compaction", "{}");
+      insItem.run("t-c-parent", "pth-c-parent", "turn-c-parent", "compaction", "{}");
+
+      // 3. Claude subagent with ONLY subagent cache (sub=1) -> turns remain turn, meta_gone emitted, known enriches sub=1
+      insT.run(
+        "t-c-sub",
+        "p-main",
+        "claudeAgent",
+        "Claude Sub",
+        "2026-03-05T02:10:00.000Z",
+        "2026-03-05T03:00:00.000Z",
+        JSON.stringify({
+          modelSelection: { model: "claude-sonnet" },
+          lineage: { parentThreadId: "t-c-parent", relationshipToParent: "subagent" },
+        }),
+      );
+      insPth.run(
+        "pth-c-sub",
+        "t-c-sub",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T02:10:00.000Z",
+          nativeThreadRef: { nativeId: "c-sub-only", driver: "claudeAgent" },
+        }),
+      );
+      insTurn.run(
+        "turn-c-sub",
+        "t-c-sub",
+        "pth-c-sub",
+        null,
+        "2026-03-05T02:11:00.000Z",
+        "2026-03-05T02:12:00.000Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 60, outputTokens: 15 } }),
+      );
+      insItem.run("t-c-sub", "pth-c-sub", "turn-c-sub", "compaction", "{}");
+
+      // 4. Multi-provider_thread gone Claude session (no cache) with compactions on BOTH provider_threads & worktree cwd tie-break
+      insT.run(
+        "t-c-multi-1",
+        "p-tie-b",
+        "claudeAgent",
+        "Multi 1",
+        "2026-03-05T03:00:00.000Z",
+        "2026-03-05T04:00:00.000Z",
+        JSON.stringify({ modelSelection: { model: "claude-haiku" } }),
+      );
+      insT.run(
+        "t-c-multi-2",
+        "p-tie-a",
+        "codex", // default_provider != claudeAgent -> model is NULL on this pth
+        "Multi 2",
+        "2026-03-05T03:05:00.000Z",
+        "2026-03-05T04:00:00.000Z",
+        JSON.stringify({ modelSelection: { model: "gpt-5" } }),
+      );
+      insPth.run(
+        "pth-c-multi-b",
+        "t-c-multi-1",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T03:00:00.000Z",
+          nativeThreadRef: { nativeId: "c-multi-gone", driver: "claudeAgent" },
+        }),
+      );
+      insPth.run(
+        "pth-c-multi-a",
+        "t-c-multi-2",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T03:00:00.000Z",
+          nativeThreadRef: { nativeId: "c-multi-gone", driver: "claudeAgent" },
+        }),
+      );
+      insTurn.run(
+        "turn-c-multi-1",
+        "t-c-multi-1",
+        "pth-c-multi-b",
+        null,
+        "2026-03-05T03:01:00.000Z",
+        "2026-03-05T03:02:00.000Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 80, outputTokens: 20 } }),
+      );
+      insItem.run("t-c-multi-1", "pth-c-multi-b", "turn-c-multi-1", "compaction", "{}");
+      insItem.run("t-c-multi-2", "pth-c-multi-a", null, "compaction", "{}");
+      insItem.run("t-c-multi-2", "pth-c-multi-a", null, "compaction", "{}");
+
+      // 5. Claude session created BEFORE $since, with cache row BEFORE $since (sub=0) AND turn AFTER $since
+      //    -> has_main_cache MUST be true so the post-$since turn becomes activity, and known still enriches post-$since cache rows!
+      insT.run(
+        "t-c-old",
+        "p-other",
+        "claudeAgent",
+        "Old Claude",
+        "2026-02-20T00:00:00.000Z",
+        "2026-03-05T05:00:00.000Z",
+        JSON.stringify({ modelSelection: { model: "claude-opus" } }),
+      );
+      insPth.run(
+        "pth-c-old",
+        "t-c-old",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-02-20T00:00:00.000Z",
+          nativeThreadRef: { nativeId: "c-old-pre-since", driver: "claudeAgent" },
+        }),
+      );
+      insTurn.run(
+        "turn-c-old-post",
+        "t-c-old",
+        "pth-c-old",
+        null,
+        "2026-03-05T05:00:00.000Z",
+        "2026-03-05T05:01:00.000Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 90, outputTokens: 30 } }),
+      );
+      insItem.run("t-c-old", "pth-c-old", "turn-c-old-post", "compaction", "{}");
+
+      // 6. Claude session still on disk ($native) -> excluded from claude_base
+      insT.run(
+        "t-c-native",
+        "p-main",
+        "claudeAgent",
+        "On Disk",
+        "2026-03-05T06:00:00.000Z",
+        "2026-03-05T07:00:00.000Z",
+        JSON.stringify({ modelSelection: { model: "claude-opus" } }),
+      );
+      insPth.run(
+        "pth-c-native",
+        "t-c-native",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T06:00:00.000Z",
+          nativeThreadRef: { nativeId: "c-on-disk", driver: "claudeAgent" },
+        }),
+      );
+      insTurn.run(
+        "turn-c-native",
+        "t-c-native",
+        "pth-c-native",
+        null,
+        "2026-03-05T06:01:00.000Z",
+        "2026-03-05T06:02:00.000Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 999, outputTokens: 111 } }),
+      );
+
+      // 7. Resumed sessions: one with cwd, one with NULL cwd (falls back to folder while keeping driven=1), one invalid JSON, one null resume
+      insRt.run(
+        "claudeAgent",
+        "t-r-1",
+        JSON.stringify({ resume: "c-resumed-cwd" }),
+        JSON.stringify({ cwd: "/resumed/path" }),
+      );
+      insRt.run("claudeAgent", "t-r-2", JSON.stringify({ resume: "c-resumed-nocwd" }), "{}");
+      insRt.run(
+        "claudeAgent",
+        "t-r-bad",
+        JSON.stringify({ resume: "c-resumed-badjson" }),
+        "{not-json",
+      );
+      insRt.run("claudeAgent", "t-r-null", JSON.stringify({}), JSON.stringify({ cwd: "/ignored" }));
+    };
+
+    const sinceIso = "2026-03-05T00:00:00.000Z";
+    const sinceMs = Date.parse(sinceIso);
+    const native = ["c-on-disk"];
+    const scanCacheRows = [
+      // Main cache for c-parent: start, cached (with 0 counters), hour=0
+      { s: "c-parent", sub: 0, dir: "-work-app-v2", day: "2026-03-05", start: 1 },
+      {
+        s: "c-parent",
+        sub: 0,
+        dir: "-work-app-v2",
+        day: "2026-03-05",
+        model: "claude-opus",
+        u: 0,
+        c: 500,
+        w: 40,
+        w1h: 10,
+        rw: 5,
+        o: 50,
+        r: 0,
+        n: 2,
+        a: 15,
+      },
+      { s: "c-parent", sub: 0, dir: "-work-app-v2", day: "2026-03-05", hour: 0, n: 2 },
+      // Subagent-only cache for c-sub-only (start=1 with sub=1 must NOT emit compactions)
+      { s: "c-sub-only", sub: 1, dir: "-work-app-v2", day: "2026-03-05", start: 1 },
+      {
+        s: "c-sub-only",
+        sub: 1,
+        dir: "-work-app-v2",
+        day: "2026-03-05",
+        model: "claude-sonnet",
+        u: 10,
+        o: 5,
+        n: 1,
+      },
+      // Pre-$since main cache row for c-old-pre-since (must set hasMainCache even though filtered out by sinceDay)
+      { s: "c-old-pre-since", sub: 0, dir: "-work-my-repo-1", day: "2026-02-20", start: 1 },
+      // Post-$since cached row for c-old-pre-since (enriched by known even though created < $since)
+      {
+        s: "c-old-pre-since",
+        sub: 0,
+        dir: "-work-my-repo-1",
+        day: "2026-03-05",
+        model: "claude-opus",
+        u: 77,
+        o: 11,
+        n: 1,
+      },
+      // Resumed with cwd -> driven=1, cwd=/resumed/path
+      { s: "c-resumed-cwd", sub: 0, dir: "-unmatched", day: "2026-03-05", start: 1 },
+      // Resumed without cwd -> driven=1, cwd falls back to folder /work/my repo_1
+      { s: "c-resumed-nocwd", sub: 0, dir: "-work-my-repo-1", day: "2026-03-05", start: 1 },
+      // Invalid runtime_payload_json -> NOT in resumed -> driven=0, cwd from folder
+      { s: "c-resumed-badjson", sub: 0, dir: "-work-wt-gem", day: "2026-03-05", start: 1 },
+      // CLI-only gone session matched only by folder -> driven=0, cwd from folder
+      {
+        s: "c-cli-only",
+        sub: 0,
+        dir: "-work-app-v2",
+        day: "2026-03-05",
+        model: "claude-sonnet",
+        u: 33,
+        o: 9,
+        n: 1,
+      },
+      // Unmatched session -> driven=0, cwd=null
+      { s: "c-orphan", sub: 0, dir: "-nowhere", day: "2026-03-05", start: 1 },
+    ];
+
+    const assertParity = (db: DatabaseSync, cacheInput: readonly object[]) => {
+      const expected = db.prepare(sessions.queries.usage).all({
+        $since: sinceIso,
+        $native: JSON.stringify(native),
+        $scanCache: JSON.stringify(cacheInput),
+      });
+      const baseRows = db.prepare(usageBaseQuery).all({
+        $since: sinceIso,
+        $native: JSON.stringify(native),
+      });
+      const actual = joinUsage(baseRows, sinceMs, cacheInput);
+      expect(normalize(actual)).toEqual(normalize(expected));
+      return actual;
+    };
+
+    // In-memory parity across full scanCache, empty scanCache, and non-array scanCache
+    const memDb = createStateDb();
+    try {
+      populate(memDb);
+      const joined = assertParity(memDb, scanCacheRows);
+      // Spot-check key behaviors
+      expect(
+        joined.find((r) => r.kind === "thread" && r.threadId === "c-parent")?.compactions,
+      ).toBe(2);
+      expect(
+        joined.find((r) => r.kind === "thread" && r.threadId === "c-parent" && r.subagent === 1)
+          ?.compactions,
+      ).toBeNull();
+      expect(
+        joined.find((r) => r.kind === "activity" && r.threadId === "c-old-pre-since"),
+      ).toMatchObject({ input: null, output: null, cwd: "/work/my repo_1" });
+      expect(
+        joined.find((r) => r.kind === "thread" && r.threadId === "c-resumed-nocwd"),
+      ).toMatchObject({ driven: 1, cwd: "/work/my repo_1" });
+      expect(
+        joined.find((r) => r.kind === "thread" && r.threadId === "c-resumed-badjson"),
+      ).toMatchObject({ driven: 0, cwd: "/work/wt_gem" });
+      expect(joined.some((r) => r.threadId === "c-on-disk")).toBe(false);
+
+      // Multi-pth gone session summed compactions = 3 across both provider_threads
+      const goneMulti = joined.find(
+        (r) => r.kind === "thread" && r.provider === "claudeAgent" && r.compactions === 3,
+      );
+      expect(goneMulti).toMatchObject({ cwd: "/work/a.dir", model: null, driven: 1 });
+
+      // Empty and missing/non-array scanCache inputs match $scanCache = "[]"
+      const emptyJoined = assertParity(memDb, []);
+      const baseRows = memDb.prepare(usageBaseQuery).all({
+        $since: sinceIso,
+        $native: JSON.stringify(native),
+      });
+      expect(normalize(joinUsage(baseRows, sinceMs, undefined))).toEqual(normalize(emptyJoined));
+      expect(normalize(joinUsage(baseRows, sinceMs, null))).toEqual(normalize(emptyJoined));
+
+      // Verify EXPLAIN QUERY PLAN for usageBaseQuery has no correlated full scans
+      const plan = memDb
+        .prepare(`EXPLAIN QUERY PLAN ${usageBaseQuery}`)
+        .all({ $since: sinceIso, $native: JSON.stringify(native) }) as {
+        id: number;
+        parent: number;
+        detail: string;
+      }[];
+      const byId = new Map(plan.map((row) => [row.id, row]));
+      for (const row of plan) {
+        const parent = byId.get(row.parent);
+        if (parent?.detail.startsWith("CORRELATED")) {
+          expect(row.detail).not.toMatch(
+            /\bSCAN (?:orchestration_v2_projection_provider_threads|orchestration_v2_projection_provider_turns|orchestration_v2_projection_turn_items|pth|pt|ti)\b/u,
+          );
+        }
+      }
+    } finally {
+      memDb.close();
+    }
+
+    // Active-WAL SQLite DB parity (uncheckpointed writes in -wal read from a separate read-only handle)
+    const dir = mkdtempSync(join(tmpdir(), "whohosts-wal-"));
+    const dbPath = join(dir, "statev2.sqlite");
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+      writer.exec(`
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT);
+        CREATE TABLE orchestration_v2_projection_threads (
+          thread_id TEXT PRIMARY KEY, project_id TEXT, default_provider TEXT, title TEXT,
+          created_at TEXT, updated_at TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads (
+          provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_turns (
+          provider_turn_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT,
+          run_attempt_id TEXT, started_at TEXT, completed_at TEXT, status TEXT, payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_turn_items (
+          thread_id TEXT, provider_thread_id TEXT, provider_turn_id TEXT, type TEXT, payload_json TEXT
+        );
+        CREATE TABLE provider_session_runtime (
+          provider_name TEXT, thread_id TEXT, resume_cursor_json TEXT, runtime_payload_json TEXT
+        );
+      `);
+      populate(writer);
+      const reader = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        assertParity(reader, scanCacheRows);
+        assertParity(reader, []);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
