@@ -178,7 +178,9 @@ const piTurnFile = `coalesce(${nativeId("pt")}, pth.file)`;
 export const PI_REFS = `pi_threads AS MATERIALIZED (
  SELECT pth.provider_thread_id AS id, pth.thread_id AS app, pth.provider, ${NATIVE_ID} AS file,
    json_extract(pth.payload_json, '$.createdAt') AS created
- FROM orchestration_v2_projection_provider_threads pth WHERE ${isPiProvider("pth")}
+ FROM orchestration_v2_projection_provider_threads pth
+ WHERE (pth.provider = 'pi' OR pth.payload_json GLOB '*"pi"*' OR pth.payload_json GLOB '*\\u*')
+   AND ${isPiProvider("pth")}
 ), pi_refs AS MATERIALIZED (
  SELECT pth.id, pth.app, pth.file FROM pi_threads pth
  WHERE pth.file IS NOT NULL OR NOT EXISTS (
@@ -198,20 +200,31 @@ export const piSessionsQuery = `WITH ${PI_REFS}, metadata AS MATERIALIZED (
  FROM orchestration_v2_projection_threads t
  LEFT JOIN projection_projects p ON p.project_id = t.project_id
  WHERE t.thread_id IN (SELECT app FROM pi_threads) OR t.default_provider = 'pi'
+), pi_ref_counts AS MATERIALIZED (
+ SELECT id, count(*) AS n FROM pi_refs GROUP BY id
+), pi_compactions AS MATERIALIZED (
+ SELECT pth.app, pth.id,
+   coalesce(${nativeId("owner")}, ${nativeId("ti")}) AS compaction_file,
+   count(*) AS n
+ FROM pi_threads pth
+ CROSS JOIN orchestration_v2_projection_turn_items ti
+   ON ti.thread_id = pth.app AND ti.provider_thread_id = pth.id
+ LEFT JOIN orchestration_v2_projection_provider_turns owner
+   ON owner.provider_turn_id = ti.provider_turn_id AND owner.provider_thread_id = pth.id
+ WHERE +ti.type = 'compaction'
+ GROUP BY pth.app, pth.id, compaction_file
 )
 SELECT 'thread' AS kind, m.app AS app, ref.file AS file, m.model, m.cwd, m.subagent,
   coalesce(pth.created, m.created_at) AS at,
-  (SELECT count(*) FROM orchestration_v2_projection_turn_items ti
-   LEFT JOIN orchestration_v2_projection_provider_turns owner
-     ON owner.provider_turn_id = ti.provider_turn_id AND owner.provider_thread_id = ref.id
-   WHERE ti.thread_id = m.app AND ti.provider_thread_id = ref.id AND ti.type = 'compaction'
-     AND CASE WHEN coalesce(${nativeId("owner")}, ${nativeId("ti")}) IS NOT NULL
-       THEN coalesce(${nativeId("owner")}, ${nativeId("ti")}) = ref.file
-       ELSE (SELECT count(*) FROM pi_refs other WHERE other.id = ref.id) = 1 END) AS compactions,
+  coalesce(cf.n, 0) + coalesce(cu.n, 0) AS compactions,
   NULL AS startedAt, NULL AS completedAt, NULL AS status, NULL AS input, NULL AS cacheRead,
   NULL AS cacheWrite, NULL AS output, NULL AS reasoning, $since AS since, ref.id AS providerThread
 FROM metadata m LEFT JOIN pi_refs ref ON ref.app = m.app
 LEFT JOIN pi_threads pth ON pth.id = ref.id
+LEFT JOIN pi_ref_counts rc ON rc.id = ref.id
+LEFT JOIN pi_compactions cf ON cf.app = m.app AND cf.id = ref.id AND cf.compaction_file = ref.file
+LEFT JOIN pi_compactions cu
+  ON cu.app = m.app AND cu.id = ref.id AND cu.compaction_file IS NULL AND rc.n = 1
 WHERE ref.id IS NOT NULL OR m.default_provider = 'pi'
 UNION ALL
 SELECT 'turn', pth.app, ${piTurnFile},
