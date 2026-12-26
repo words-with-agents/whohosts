@@ -324,7 +324,7 @@ describe("t3code session queries", () => {
               },
             },
           ],
-        }),
+        }).replace("pullRequests", "pull\\u0052equests"),
       );
       insertThread.run(
         "t-pi",
@@ -939,6 +939,11 @@ describe("t3code session queries", () => {
             ? indexed.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(params)
             : indexed.prepare(`EXPLAIN QUERY PLAN ${sql}`).all()
         ) as { id: number; parent: number; detail: string }[];
+        if (sql === sessions.queries.pulls) {
+          expect(plan.map((row) => row.detail)).toContainEqual(
+            expect.stringMatching(/SEARCH pi_refs_rel .*\(id=\?\)/u),
+          );
+        }
         const byId = new Map(plan.map((row) => [row.id, row]));
         for (const row of plan) {
           const parent = byId.get(row.parent);

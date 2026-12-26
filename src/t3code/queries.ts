@@ -328,7 +328,7 @@ const LINKS = `WITH links AS MATERIALIZED (SELECT t.thread_id AS thread, t.defau
     .map(([name, path]) => FIELD(name!, path!))
     .join(",\n  ")}
 FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') pr
-WHERE instr(t.payload_json, '"pullRequests"') > 0
+WHERE (instr(t.payload_json, '"pullRequests"') > 0 OR instr(t.payload_json, '\\u') > 0)
   AND json_array_length(t.payload_json, '$.pullRequests') > 0),
 first AS (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY linked) AS n FROM links),
 latest AS MATERIALIZED (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY synced DESC) AS n FROM links),
@@ -352,7 +352,7 @@ const PI_PULL_FILE = `(WITH eligible AS (
 )
 SELECT CASE WHEN count(file) = 0 THEN (
     SELECT CASE WHEN count(DISTINCT file) = 1 THEN max(file) END
-    FROM pi_refs_rel WHERE id IN (SELECT id FROM eligible)
+    FROM eligible CROSS JOIN pi_refs_rel ON pi_refs_rel.id = eligible.id
   ) WHEN count(DISTINCT file) = 1 AND count(file) = count(*) THEN max(file) END
 FROM historical)`;
 
