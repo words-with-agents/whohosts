@@ -1,8 +1,8 @@
 import { cachedColumns, type ScanCacheRow } from "./cache.ts";
 
 // The SQL that reads T3 Code's state database (`stateDb`) and the bind parameters it takes
-// (`$since`, `$scanCache`, `$native`, `$github`). Provider ids are T3's own; `providers` maps them
-// to agent host ids.
+// (`$since`, `$scanCache`, `$native`, `$github`, optional `$hasCache`). Provider ids are T3's own;
+// `providers` maps them to agent host ids.
 
 /** T3's provider ids that are agent hosts under another id. */
 export const providers: Readonly<Record<string, string>> = {
@@ -38,8 +38,6 @@ const providerDriver = (alias: string) =>
     json_extract(${alias}.payload_json, '$.driver'), ${alias}.provider)`;
 export const isPiProvider = (alias: string) => `(${providerDriver(alias)} = 'pi')`;
 const NATIVE_ID = nativeId("pth");
-/** A T3 thread's id as a usage thread: a subagent's is its parent's. */
-const THREAD_ID = `coalesce(${SUBAGENT_PARENT_ID}, t.thread_id)`;
 
 /**
  * The Claude session each T3 thread's runtime last resumed, which can be one no provider thread
@@ -76,7 +74,14 @@ WHERE cp.provider_thread_id IS NULL
     SELECT provider_thread_id FROM pth_parsed
     WHERE driver = 'pi' AND provider_thread_id IS NOT NULL
   )
-GROUP BY cp.thread_id)`;
+GROUP BY cp.thread_id),
+non_native_threads AS MATERIALIZED (SELECT t.thread_id, t.default_provider, t.created_at,
+  json_extract(t.payload_json, '$.modelSelection.model') AS model,
+  coalesce(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+  ${SUBAGENT_PARENT_ID} AS parent_id
+FROM orchestration_v2_projection_threads t
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+WHERE t.default_provider NOT IN (${NATIVE_LIST}))`;
 
 // The scan cache's rows for the Claude sessions no listed transcript counts (`cache.ts`).
 // The Claude provider threads whose transcript this scan did not list, with their T3 thread's
@@ -133,30 +138,29 @@ WHERE x.day >= substr($since, 1, 10))`;
 // reaches each one's turns through their index by thread.
 export const usageQuery = `WITH ${CLAUDE_CTES}
 SELECT 'turn' AS kind, pth.provider AS provider,
-  coalesce(pt.completed_at, pt.started_at) AS at, ${THREAD},
+  coalesce(pt.completed_at, pt.started_at) AS at,
+  t.model AS model, t.cwd AS cwd, t.parent_id IS NOT NULL AS subagent,
   ${USAGE("inputTokens")} AS input, ${USAGE("cachedInputTokens")} AS cacheRead,
   ${USAGE("cacheCreationTokens")} AS cacheWrite, ${USAGE("outputTokens")} AS output,
   ${USAGE("reasoningTokens")} AS reasoning, NULL AS compactions, NULL AS cacheWrite1h,
   NULL AS cacheRewrite, NULL AS requests, 1 AS driven,
   pt.started_at AS startedAt, pt.completed_at AS completedAt, pt.status AS status, NULL AS hour,
-  NULL AS active, ${THREAD_ID} AS threadId
-FROM orchestration_v2_projection_threads t
+  NULL AS active, coalesce(t.parent_id, t.thread_id) AS threadId
+FROM non_native_threads t
 CROSS JOIN orchestration_v2_projection_provider_turns pt ON pt.thread_id = t.thread_id
 JOIN pth_parsed pth ON pth.provider_thread_id = pt.provider_thread_id
-LEFT JOIN projection_projects p ON p.project_id = t.project_id
-WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND pth.provider NOT IN (${NATIVE_LIST})
+WHERE pth.provider NOT IN (${NATIVE_LIST})
   AND pth.driver != 'pi'
   AND coalesce(pt.completed_at, pt.started_at) >= $since
 UNION ALL
-SELECT 'thread', t.default_provider, t.created_at, ${THREAD},
+SELECT 'thread', t.default_provider, t.created_at, t.model, t.cwd, t.parent_id IS NOT NULL,
   NULL, NULL, NULL, NULL, NULL,
   coalesce(npc.n, 0), NULL, NULL, NULL, 1, NULL, NULL, NULL, NULL, NULL,
   NULL
-FROM orchestration_v2_projection_threads t
-LEFT JOIN projection_projects p ON p.project_id = t.project_id
+FROM non_native_threads t
 LEFT JOIN pi_thread_keys pik ON pik.thread_id = t.thread_id AND pik.provider = t.default_provider
 LEFT JOIN non_pi_compactions npc ON npc.thread_id = t.thread_id
-WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND t.created_at >= $since AND pik.thread_id IS NULL
+WHERE t.created_at >= $since AND pik.thread_id IS NULL
 UNION ALL
 SELECT CASE WHEN g.has_main_cache THEN 'activity' ELSE 'turn' END,
   g.provider, coalesce(pt.completed_at, pt.started_at), g.model, g.cwd, g.subagent,
@@ -178,10 +182,12 @@ SELECT CASE WHEN start THEN 'thread' WHEN hour IS NOT NULL THEN 'hour' ELSE 'cac
 FROM filled`;
 
 /**
- * Base usage query without `$scanCache`: binds only `$since` and `$native`. Returns non-native
- * usage rows plus compact Claude turn/session and metadata rows (`meta_claude_turn`, `meta_gone`,
- * `meta_known`, `meta_resumed`, `meta_folder`) for `joinUsage` to join with reduced scan-cache rows
- * in JavaScript without passing `$scanCache` through SQLite `json_each`.
+ * Base usage query without `$scanCache`: binds `$since`, `$native`, and optional `$hasCache` (`0`
+ * skips `meta_known`, `meta_resumed`, and `meta_folder` when the scan cache is empty; `1` or
+ * unbound/`NULL` includes them). Returns non-native usage rows plus compact Claude turn/session
+ * and metadata rows (`meta_claude_turn`, `meta_gone`, `meta_known`, `meta_resumed`, `meta_folder`)
+ * for `joinUsage` to join with reduced scan-cache rows in JavaScript without passing `$scanCache`
+ * through SQLite `json_each`.
  */
 export const usageBaseQuery = `WITH ${USAGE_SHARED_CTES},
 claude_base AS MATERIALIZED (SELECT pth.native_id AS id, pth.provider_thread_id, pth.thread_id,
@@ -201,27 +207,26 @@ LEFT JOIN compactions_by_pth cp ON cp.thread_id = pth.thread_id
 WHERE pth.provider = '${CLAUDE}' AND pth.native_id IS NOT NULL
   AND pth.native_id NOT IN (SELECT value FROM json_each($native)))
 SELECT 'turn' AS kind, pth.provider AS provider,
-  coalesce(pt.completed_at, pt.started_at) AS at, ${THREAD},
+  coalesce(pt.completed_at, pt.started_at) AS at,
+  t.model AS model, t.cwd AS cwd, t.parent_id IS NOT NULL AS subagent,
   ${USAGE("inputTokens")} AS input, ${USAGE("cachedInputTokens")} AS cacheRead,
   ${USAGE("cacheCreationTokens")} AS cacheWrite, ${USAGE("outputTokens")} AS output,
   ${USAGE("reasoningTokens")} AS reasoning, NULL AS compactions,
   pt.started_at AS startedAt, pt.completed_at AS completedAt, pt.status AS status,
-  ${THREAD_ID} AS threadId, NULL AS metaKey
-FROM orchestration_v2_projection_threads t
+  coalesce(t.parent_id, t.thread_id) AS threadId, NULL AS metaKey
+FROM non_native_threads t
 CROSS JOIN orchestration_v2_projection_provider_turns pt ON pt.thread_id = t.thread_id
 JOIN pth_parsed pth ON pth.provider_thread_id = pt.provider_thread_id
-LEFT JOIN projection_projects p ON p.project_id = t.project_id
-WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND pth.provider NOT IN (${NATIVE_LIST})
+WHERE pth.provider NOT IN (${NATIVE_LIST})
   AND pth.driver != 'pi'
   AND coalesce(pt.completed_at, pt.started_at) >= $since
 UNION ALL
-SELECT 'thread', t.default_provider, t.created_at, ${THREAD},
+SELECT 'thread', t.default_provider, t.created_at, t.model, t.cwd, t.parent_id IS NOT NULL,
   NULL, NULL, NULL, NULL, NULL, coalesce(npc.n, 0), NULL, NULL, NULL, NULL, NULL
-FROM orchestration_v2_projection_threads t
-LEFT JOIN projection_projects p ON p.project_id = t.project_id
+FROM non_native_threads t
 LEFT JOIN pi_thread_keys pik ON pik.thread_id = t.thread_id AND pik.provider = t.default_provider
 LEFT JOIN non_pi_compactions npc ON npc.thread_id = t.thread_id
-WHERE t.default_provider NOT IN (${NATIVE_LIST}) AND t.created_at >= $since AND pik.thread_id IS NULL
+WHERE t.created_at >= $since AND pik.thread_id IS NULL
 UNION ALL
 SELECT 'meta_claude_turn', g.provider, coalesce(pt.completed_at, pt.started_at),
   g.model, g.cwd, g.subagent,
@@ -244,19 +249,20 @@ SELECT 'meta_known', NULL, NULL, NULL, min(c.cwd), max(c.subagent),
   NULL, NULL, NULL, NULL, NULL, sum(c.compactions), NULL, NULL, NULL,
   min(CASE WHEN c.usageThreadId != c.id THEN c.usageThreadId END), c.id
 FROM claude_base c
+WHERE coalesce($hasCache, 1) = 1
 GROUP BY c.id
 UNION ALL
 SELECT 'meta_resumed', NULL, NULL, NULL, min(json_extract(runtime_payload_json, '$.cwd')), NULL,
   NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, id
 FROM (${RESUMED_SESSIONS} AND json_valid(runtime_payload_json))
-WHERE id IS NOT NULL
+WHERE coalesce($hasCache, 1) = 1 AND id IS NOT NULL
 GROUP BY id
 UNION ALL
 SELECT 'meta_folder', NULL, NULL, NULL, min(root), NULL,
   NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ${FOLDER("root")}
 FROM (SELECT workspace_root AS root FROM projection_projects WHERE workspace_root IS NOT NULL
   UNION ALL SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads)
-WHERE root IS NOT NULL
+WHERE coalesce($hasCache, 1) = 1 AND root IS NOT NULL
 GROUP BY ${FOLDER("root")}`;
 
 interface KnownClaude {
@@ -529,11 +535,11 @@ const NATIVE_PTH_CTES = `pth_parsed AS MATERIALIZED (
    ON pt.provider_thread_id = pth.id
  WHERE ${piTurnFile} IS NOT NULL
 ), native_threads AS (
- SELECT driver AS provider, native_id AS id, app
+ SELECT DISTINCT driver AS provider, native_id AS id, app
  FROM pth_parsed
  WHERE driver IN ('${CLAUDE}', 'codex') AND native_id IS NOT NULL
- UNION
- SELECT 'pi', ref.file, ref.app FROM pi_refs_non_null ref
+ UNION ALL
+ SELECT DISTINCT 'pi', ref.file, ref.app FROM pi_refs_non_null ref
 )`;
 
 // Each T3 thread's title, for the thread its harness keeps: a native session's by the id
@@ -546,7 +552,7 @@ pi_thread_keys AS MATERIALIZED (
 )
 SELECT n.provider AS provider, n.id AS id, t.title AS title, t.updated_at AS at
 FROM native_threads n
-JOIN orchestration_v2_projection_threads t ON t.thread_id = n.app
+CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = n.app
 WHERE t.title IS NOT NULL
 UNION ALL
 SELECT t.default_provider, t.thread_id, t.title, t.updated_at
@@ -567,21 +573,21 @@ const LINEAGE_COLUMNS = `t.thread_id AS thread, t.title AS title, t.updated_at A
 export const lineageQuery = `WITH ${NATIVE_PTH_CTES}
 SELECT n.provider AS provider, n.id AS id, 1 AS named, ${LINEAGE_COLUMNS}
 FROM native_threads n
-JOIN orchestration_v2_projection_threads t ON t.thread_id = n.app
+CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = n.app
 UNION ALL
 SELECT '${CLAUDE}', r.id, 0, ${LINEAGE_COLUMNS}
 FROM (${RESUMED_SESSIONS}) r
-JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
 WHERE r.id IS NOT NULL
 ORDER BY named, at, id`;
 
-const FIELD = (name: string, path: string) => `json_extract(pr.value, '$.${path}') AS ${name}`;
+const FIELD = (name: string, path: string) => `json_extract(pr_b, '$.${path}') AS ${name}`;
 
 // Every link of a pull request to a thread; the first link and the latest copy of each; the author
 // most of them name; and the filter that keeps the machine's own, opened before they were linked.
-const LINKS = `WITH links AS MATERIALIZED (SELECT t.thread_id AS thread, t.default_provider AS provider,
-  json_extract(t.payload_json, '$.modelSelection.model') AS model,
-  json_extract(t.payload_json, '$.historyOrigin') AS origin, t.created_at AS started,
+// `LIMIT -1 OFFSET 0` keeps the inner select a streaming co-routine so `jsonb(pr.value)` runs once
+// per PR without materializing every PR payload into a second temp B-tree.
+const LINKS = `WITH links AS MATERIALIZED (SELECT thread, provider, model, origin, started,
   ${[
     ["host", "host"],
     ["repo", "repository"],
@@ -596,8 +602,13 @@ const LINKS = `WITH links AS MATERIALIZED (SELECT t.thread_id AS thread, t.defau
   ]
     .map(([name, path]) => FIELD(name!, path!))
     .join(",\n  ")}
+FROM (SELECT t.thread_id AS thread, t.default_provider AS provider,
+  json_extract(t.payload_json, '$.modelSelection.model') AS model,
+  json_extract(t.payload_json, '$.historyOrigin') AS origin, t.created_at AS started,
+  CASE WHEN pr.type = 'object' THEN jsonb(pr.value) END AS pr_b
 FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') pr
-WHERE json_array_length(t.payload_json, '$.pullRequests') > 0),
+WHERE json_array_length(t.payload_json, '$.pullRequests') > 0
+LIMIT -1 OFFSET 0)),
 first AS (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY linked) AS n FROM links),
 latest AS MATERIALIZED (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY synced DESC) AS n FROM links),
 me AS (SELECT author FROM latest WHERE n = 1 AND author IS NOT NULL
