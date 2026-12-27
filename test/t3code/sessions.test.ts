@@ -1777,4 +1777,302 @@ describe("t3code session queries", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("LINKS queries handle escaped \\u keys and missing, empty, null, or non-array pullRequests without instr prefilters", () => {
+    expect(sessions.queries.pullKeys).not.toContain("instr(");
+    expect(sessions.queries.pulls).not.toContain("instr(");
+
+    const db = createStateDb();
+    try {
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const pr = (number: number, linkedAt: string) => ({
+        host: "github.com",
+        repository: "org/repo",
+        number,
+        source: "agent",
+        linkedAt,
+        snapshot: {
+          state: "open",
+          syncedAt: linkedAt,
+          author: { login: "maxi" },
+        },
+      });
+
+      insT.run(
+        "t-null",
+        null,
+        "codex",
+        "Null",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        null,
+      );
+      insT.run(
+        "t-missing",
+        null,
+        "codex",
+        "Missing",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        "{}",
+      );
+      insT.run(
+        "t-unicode-no-pr",
+        null,
+        "codex",
+        "Unicode",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        '{"note":"caf\\u00e9"}',
+      );
+      insT.run(
+        "t-pr-null",
+        null,
+        "codex",
+        "PR null",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        JSON.stringify({ pullRequests: null }),
+      );
+      insT.run(
+        "t-pr-empty",
+        null,
+        "codex",
+        "PR empty",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        JSON.stringify({ pullRequests: [] }),
+      );
+      insT.run(
+        "t-pr-object",
+        null,
+        "codex",
+        "PR object",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        JSON.stringify({ pullRequests: { number: 999 } }),
+      );
+      insT.run(
+        "t-pr-scalar",
+        null,
+        "codex",
+        "PR scalar",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        JSON.stringify({ pullRequests: "none" }),
+      );
+      insT.run(
+        "t-pr-populated",
+        null,
+        "codex",
+        "Populated",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T02:00:00Z",
+        JSON.stringify({
+          modelSelection: { model: "gpt-5" },
+          pullRequests: [pr(101, "2026-03-01T01:10:00Z"), pr(102, "2026-03-01T01:20:00Z")],
+        }),
+      );
+      insT.run(
+        "t-pr-escaped",
+        null,
+        "claudeAgent",
+        "Escaped",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T02:00:00Z",
+        JSON.stringify({
+          modelSelection: { model: "claude-opus" },
+          pullRequests: [pr(103, "2026-03-01T01:30:00Z")],
+        }).replace("pullRequests", "pull\\u0052equests"),
+      );
+
+      const keys = db.prepare(sessions.queries.pullKeys).all();
+      expect(keys).toEqual([
+        { repo: "org/repo", number: 101, state: "open", synced: "2026-03-01T01:10:00Z" },
+        { repo: "org/repo", number: 102, state: "open", synced: "2026-03-01T01:20:00Z" },
+        { repo: "org/repo", number: 103, state: "open", synced: "2026-03-01T01:30:00Z" },
+      ]);
+
+      const pulls = db
+        .prepare(sessions.queries.pulls)
+        .all({ $since: "2026-03-01T00:00:00Z", $github: "[]" });
+      expect(pulls).toEqual([
+        expect.objectContaining({
+          provider: "codex",
+          model: "gpt-5",
+          repo: "org/repo",
+          state: "open",
+        }),
+        expect.objectContaining({
+          provider: "codex",
+          model: "gpt-5",
+          repo: "org/repo",
+          state: "open",
+        }),
+        expect.objectContaining({
+          provider: "claudeAgent",
+          model: "claude-opus",
+          repo: "org/repo",
+          state: "open",
+        }),
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("usageQuery handles empty and populated $scanCache with duplicate and null workspace_root without UNION merge sorts in folders", () => {
+    const db = createStateDb();
+    try {
+      const insProj = db.prepare(`INSERT INTO projection_projects VALUES (?, ?)`);
+      insProj.run("p-null-1", null);
+      insProj.run("p-null-2", null);
+      insProj.run("p-dup-1", "/work/dup");
+      insProj.run("p-dup-2", "/work/dup");
+      insProj.run("p-col-1", "/work/a_dir");
+      insProj.run("p-col-2", "/work/a.dir");
+      insProj.run("p-col-3", "/work/a dir");
+
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insT.run(
+        "t-dup-wt",
+        "p-dup-1",
+        "gemini",
+        "Dup WT",
+        "2026-03-05T00:00:00Z",
+        "2026-03-05T01:00:00Z",
+        JSON.stringify({ worktreePath: "/work/dup" }),
+      );
+      insT.run(
+        "t-col-wt",
+        "p-col-1",
+        "gemini",
+        "Col WT",
+        "2026-03-05T00:05:00Z",
+        "2026-03-05T01:00:00Z",
+        JSON.stringify({ worktreePath: "/work/a-dir" }),
+      );
+      insT.run(
+        "t-wt-only",
+        "p-null-1",
+        "claudeAgent",
+        "WT Only",
+        "2026-03-05T00:10:00Z",
+        "2026-03-05T01:00:00Z",
+        JSON.stringify({ worktreePath: "/work/wt_only" }),
+      );
+      insT.run(
+        "t-null-wt",
+        "p-null-2",
+        "claudeAgent",
+        "Null WT",
+        "2026-03-05T00:15:00Z",
+        "2026-03-05T01:00:00Z",
+        JSON.stringify({ worktreePath: null }),
+      );
+      insT.run(
+        "t-no-wt",
+        "p-null-2",
+        "claudeAgent",
+        "No WT",
+        "2026-03-05T00:20:00Z",
+        "2026-03-05T01:00:00Z",
+        "{}",
+      );
+
+      const insRt = db.prepare(`INSERT INTO provider_session_runtime VALUES (?, ?, ?, ?)`);
+      insRt.run(
+        "claudeAgent",
+        "t-wt-only",
+        JSON.stringify({ resume: "c-res-cwd" }),
+        JSON.stringify({ cwd: "/work/runtime-cwd" }),
+      );
+      insRt.run("claudeAgent", "t-null-wt", JSON.stringify({ resume: "c-res-nocwd" }), "{}");
+      insRt.run("claudeAgent", "t-no-wt", JSON.stringify({ resume: "c-res-bad" }), "{bad-json");
+
+      const sinceIso = "2026-03-05T00:00:00.000Z";
+      const sinceMs = Date.parse(sinceIso);
+      const normalize = (rows: readonly Record<string, unknown>[]) =>
+        rows
+          .map((row) =>
+            JSON.stringify(
+              Object.keys(row)
+                .sort()
+                .map((key) => [key, row[key] ?? null]),
+            ),
+          )
+          .sort();
+
+      // Empty $scanCache: returns non-native threads with exact parity to usageBaseQuery + joinUsage
+      const emptyUsage = db
+        .prepare(sessions.queries.usage)
+        .all({ $since: sinceIso, $scanCache: "[]", $native: "[]" });
+      const baseRows = db.prepare(usageBaseQuery).all({ $since: sinceIso, $native: "[]" });
+      expect(normalize(emptyUsage)).toEqual(normalize(joinUsage(baseRows, sinceMs, [])));
+      expect(emptyUsage.filter((r) => r.kind === "thread" && r.provider === "gemini")).toHaveLength(
+        2,
+      );
+
+      // Populated $scanCache: deduplicates duplicate roots, ignores NULL workspace_root, picks min(root) on collisions
+      const cacheRows = [
+        { s: "c-dup", sub: 0, dir: "-work-dup", day: "2026-03-05", start: 1 },
+        { s: "c-col", sub: 0, dir: "-work-a-dir", day: "2026-03-05", start: 1 },
+        { s: "c-wt", sub: 0, dir: "-work-wt-only", day: "2026-03-05", start: 1 },
+        { s: "c-res-cwd", sub: 0, dir: "-work-dup", day: "2026-03-05", start: 1 },
+        { s: "c-res-nocwd", sub: 0, dir: "-work-a-dir", day: "2026-03-05", start: 1 },
+        { s: "c-miss", sub: 0, dir: "-work-missing", day: "2026-03-05", start: 1 },
+      ];
+      const populatedUsage = db.prepare(sessions.queries.usage).all({
+        $since: sinceIso,
+        $scanCache: JSON.stringify(cacheRows),
+        $native: "[]",
+      });
+      expect(normalize(populatedUsage)).toEqual(normalize(joinUsage(baseRows, sinceMs, cacheRows)));
+      expect(populatedUsage.find((r) => r.threadId === "c-dup")).toMatchObject({
+        cwd: "/work/dup",
+        driven: 0,
+      });
+      expect(populatedUsage.find((r) => r.threadId === "c-col")).toMatchObject({
+        cwd: "/work/a dir",
+        driven: 0,
+      });
+      expect(populatedUsage.find((r) => r.threadId === "c-wt")).toMatchObject({
+        cwd: "/work/wt_only",
+        driven: 0,
+      });
+      expect(populatedUsage.find((r) => r.threadId === "c-res-cwd")).toMatchObject({
+        cwd: "/work/runtime-cwd",
+        driven: 1,
+      });
+      expect(populatedUsage.find((r) => r.threadId === "c-res-nocwd")).toMatchObject({
+        cwd: "/work/a dir",
+        driven: 1,
+      });
+      expect(populatedUsage.find((r) => r.threadId === "c-miss")).toMatchObject({
+        cwd: null,
+        driven: 0,
+      });
+
+      // Verify EXPLAIN QUERY PLAN for folders / meta_folder uses UNION ALL (no MERGE (UNION))
+      for (const plan of [
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${sessions.queries.usage}`)
+          .all({ $since: sinceIso, $scanCache: "[]", $native: "[]" }),
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${sessions.queries.usage}`)
+          .all({ $since: sinceIso, $scanCache: JSON.stringify(cacheRows), $native: "[]" }),
+        db.prepare(`EXPLAIN QUERY PLAN ${usageBaseQuery}`).all({ $since: sinceIso, $native: "[]" }),
+      ] as { detail: string }[][]) {
+        expect(plan.map((row) => row.detail)).not.toContainEqual(
+          expect.stringMatching(/MERGE \(UNION\)/u),
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -115,11 +115,12 @@ LEFT JOIN compactions_by_pth cp ON cp.thread_id = c.thread_id
 WHERE c.id IN (SELECT s FROM cached) GROUP BY c.id),
 resumed AS MATERIALIZED (SELECT id, min(json_extract(runtime_payload_json, '$.cwd')) AS cwd
 FROM (${RESUMED_SESSIONS} AND json_valid(runtime_payload_json))
+WHERE EXISTS (SELECT 1 FROM cached)
 GROUP BY 1),
 folders AS MATERIALIZED (SELECT ${FOLDER("root")} AS dir, min(root) AS cwd
-FROM (SELECT workspace_root AS root FROM projection_projects
-  UNION SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads)
-WHERE root IS NOT NULL GROUP BY 1),
+FROM (SELECT workspace_root AS root FROM projection_projects WHERE workspace_root IS NOT NULL
+  UNION ALL SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads)
+WHERE root IS NOT NULL AND EXISTS (SELECT 1 FROM cached) GROUP BY 1),
 filled AS (SELECT x.*, k.id IS NOT NULL OR r.id IS NOT NULL AS driven,
   coalesce(k.cwd, r.cwd, f.cwd) AS cwd,
   x.sub OR coalesce(k.subagent, 0) AS subagent, k.compactions,
@@ -253,8 +254,8 @@ GROUP BY id
 UNION ALL
 SELECT 'meta_folder', NULL, NULL, NULL, min(root), NULL,
   NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ${FOLDER("root")}
-FROM (SELECT workspace_root AS root FROM projection_projects
-  UNION SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads)
+FROM (SELECT workspace_root AS root FROM projection_projects WHERE workspace_root IS NOT NULL
+  UNION ALL SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads)
 WHERE root IS NOT NULL
 GROUP BY ${FOLDER("root")}`;
 
@@ -596,8 +597,7 @@ const LINKS = `WITH links AS MATERIALIZED (SELECT t.thread_id AS thread, t.defau
     .map(([name, path]) => FIELD(name!, path!))
     .join(",\n  ")}
 FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') pr
-WHERE (instr(t.payload_json, '"pullRequests"') > 0 OR instr(t.payload_json, '\\u') > 0)
-  AND json_array_length(t.payload_json, '$.pullRequests') > 0),
+WHERE json_array_length(t.payload_json, '$.pullRequests') > 0),
 first AS (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY linked) AS n FROM links),
 latest AS MATERIALIZED (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY synced DESC) AS n FROM links),
 me AS (SELECT author FROM latest WHERE n = 1 AND author IS NOT NULL
