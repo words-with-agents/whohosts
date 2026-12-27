@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { detectHost, getHost, hosts, normalizeHostId } from "../src/index.ts";
-import { allHosts } from "../src/adapters.ts";
+import { allHosts, detectHost, getHost, hosts, normalizeHostId } from "../src/index.ts";
+import { adapters, allHosts as adapterAllHosts } from "../src/adapters.ts";
 
 const agent = (env: Record<string, string>, weak = true) =>
   detectHost(env, { hosts: allHosts, weak }).agent;
@@ -12,6 +12,8 @@ describe("registry", () => {
     expect(new Set(ids).size).toBe(16);
     expect(hosts.every((host) => host.role === "agent")).toBe(true);
     expect(allHosts).toHaveLength(17);
+    expect(allHosts).toStrictEqual([...hosts, ...adapters.map((a) => a.host)]);
+    expect(adapterAllHosts).toBe(allHosts);
   });
 
   it("resolves aliases and any case", () => {

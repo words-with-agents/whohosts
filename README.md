@@ -15,11 +15,12 @@ pnpm add whohosts
 Ids are the ones the `skills` CLI uses, with aliases such as `claude` and `gemini`.
 
 ```ts
-import { detectHost, getHost, normalizeHostId } from "whohosts";
+import { allHosts, detectHost, getHost, normalizeHostId } from "whohosts";
 
 normalizeHostId("claude"); // "claude-code"
 getHost("codex")?.env.session; // "CODEX_THREAD_ID"
 detectHost(process.env).agent?.host.id; // the agent running this command, if any
+detectHost(process.env, { hosts: allHosts }).wrapper?.threadId; // the T3 Code thread, if there is one
 ```
 
 `detectHost` takes `{ weak: false }` to ignore markers a person's shell can also set, and `{ hosts }` to add adapters.
@@ -74,7 +75,7 @@ t3code.resources?.oomScoreAdj; // 800
 
 ## Add an adapter
 
-An adapter is a host that is not one of the agents. Put it in `src/<name>/`, export an `Adapter`: a `Host` made with `defineHost` (role `wrapper` for an app or terminal manager) and `paths(home)`. Add one line to the list in `src/adapters.ts`. Nothing else in `src` may name it: a test fails if it does.
+An adapter is a host that is not one of the agents. Put it in `src/<name>/`, export an `Adapter`: a `Host` made with `defineHost` (role `wrapper` for an app or terminal manager) and `paths(home)`. Add one line to the list in `src/adapters.ts` and its host row to `allHosts` in `src/index.ts`. Nothing else in `src` may name it: a test fails if it does.
 
 ## License
 

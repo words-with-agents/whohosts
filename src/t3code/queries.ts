@@ -457,9 +457,13 @@ export const PI_REFS = `pi_threads AS MATERIALIZED (
    ON pt.provider_thread_id = pth.id
 )`;
 
-const PI_TURN_USAGE = (field: string) => `CASE
-  WHEN json_type(pt.payload_json, '$.turnTokenUsage') = 'object' THEN ${USAGE(field)}
-  ELSE json_extract(pt.payload_json, '$.tokenUsage.${field}') END`;
+const PI_USAGE_FIELDS = [
+  "inputTokens",
+  "cachedInputTokens",
+  "cacheCreationTokens",
+  "outputTokens",
+  "reasoningTokens",
+] as const;
 
 export const piSessionsQuery = `WITH ${PI_REFS}, metadata AS MATERIALIZED (
  SELECT t.thread_id AS app, t.default_provider, t.created_at, ${THREAD}
@@ -493,17 +497,26 @@ LEFT JOIN pi_compactions cu
   ON cu.app = m.app AND cu.id = ref.id AND cu.compaction_file IS NULL AND rc.n = 1
 WHERE ref.id IS NOT NULL OR m.default_provider = 'pi'
 UNION ALL
-SELECT 'turn', pth.app, ${piTurnFile},
-  coalesce(json_extract(pt.payload_json, '$.model'), json_extract(pt.payload_json, '$.modelSelection.model'),
-    CASE WHEN m.default_provider = pth.provider THEN m.model END),
-  m.cwd, m.subagent, coalesce(pt.completed_at, pt.started_at),
-  NULL, pt.started_at, pt.completed_at, pt.status,
-  ${["inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens"].map(PI_TURN_USAGE).join(", ")},
-  NULL, pth.id
-FROM pi_threads pth CROSS JOIN orchestration_v2_projection_provider_turns pt
-  ON pt.provider_thread_id = pth.id
-JOIN metadata m ON m.app = pth.app
-WHERE coalesce(pt.completed_at, pt.started_at) >= $since
+SELECT 'turn', app, file, model, cwd, subagent, at,
+  NULL, startedAt, completedAt, status,
+  ${PI_USAGE_FIELDS.map((field) => `json_extract(u_b, '$.${field}')`).join(", ")},
+  NULL, id
+FROM (
+  SELECT pth.app, ${piTurnFile} AS file,
+    coalesce(json_extract(pt.payload_json, '$.model'), json_extract(pt.payload_json, '$.modelSelection.model'),
+      CASE WHEN m.default_provider = pth.provider THEN m.model END) AS model,
+    m.cwd, m.subagent, coalesce(pt.completed_at, pt.started_at) AS at,
+    pt.started_at AS startedAt, pt.completed_at AS completedAt, pt.status, pth.id,
+    CASE WHEN json_type(pt.payload_json, '$.turnTokenUsage') = 'object'
+      THEN jsonb_extract(pt.payload_json, '$.turnTokenUsage')
+      WHEN json_type(pt.payload_json, '$.tokenUsage') = 'object'
+      THEN jsonb_extract(pt.payload_json, '$.tokenUsage') END AS u_b
+  FROM pi_threads pth CROSS JOIN orchestration_v2_projection_provider_turns pt
+    ON pt.provider_thread_id = pth.id
+  JOIN metadata m ON m.app = pth.app
+  WHERE coalesce(pt.completed_at, pt.started_at) >= $since
+  LIMIT -1 OFFSET 0
+)
 ORDER BY at, app, file`;
 
 /**
