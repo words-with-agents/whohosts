@@ -9,12 +9,14 @@ import {
   type ScanCacheRow,
 } from "./cache.ts";
 import {
+  joinUsage,
   lineageQuery,
   piSessionsQuery,
   providers,
   pullKeysQuery,
   pullsQuery,
   titlesQuery,
+  usageBaseQuery,
   usageQuery,
 } from "./queries.ts";
 
@@ -32,12 +34,14 @@ export const sessions: HostSessions = {
   providers,
   queries: {
     usage: usageQuery,
+    usageBase: usageBaseQuery,
     piSessions: piSessionsQuery,
     titles: titlesQuery,
     lineage: lineageQuery,
     pulls: pullsQuery,
     pullKeys: pullKeysQuery,
   },
+  joinUsage,
   usageCache: {
     locate: scanCachePath,
     open: openScanCache,

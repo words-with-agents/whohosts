@@ -48,17 +48,27 @@ export interface HostSessions {
   /** The host's provider ids that are agent hosts under another id, as `{ claudeAgent: "claude-code" }`. */
   readonly providers: Readonly<Record<string, string>>;
   /**
-   * SQLite queries on `stateDb`. They bind `$since` (an ISO time, usage and pulls), `$scanCache` and
-   * `$native` (usage, JSON arrays) and `$github` (pulls). Columns are named in each query.
+   * SQLite queries on `stateDb`. They bind `$since` (an ISO time, usage, usageBase and pulls),
+   * `$scanCache` (usage, JSON array), `$native` (usage and usageBase, JSON array) and `$github`
+   * (pulls). `usageBase` returns base rows plus compact metadata rows for `joinUsage` to join with
+   * reduced cache rows in JS without passing `$scanCache` through SQLite. Columns are named in each
+   * query.
    */
   readonly queries: {
     readonly usage: string;
+    readonly usageBase?: string;
     readonly piSessions: string;
     readonly titles: string;
     readonly lineage: string;
     readonly pulls: string;
     readonly pullKeys: string;
   };
+  /** Joins rows from `queries.usageBase` with reduced `usageCache` rows in JS, matching `queries.usage`. */
+  readonly joinUsage?: (
+    rows: readonly Readonly<Record<string, unknown>>[],
+    sinceMs: number,
+    scanCacheRows: unknown,
+  ) => Record<string, string | number | null>[];
   /** The host's own cache of what it read from agents' transcripts, which outlives the transcripts. */
   readonly usageCache?: {
     /** The folder to list and the file name pattern to take the newest version by, under the host's home folder. */
