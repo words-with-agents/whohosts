@@ -49,10 +49,11 @@ export interface HostSessions {
   readonly providers: Readonly<Record<string, string>>;
   /**
    * SQLite queries on `stateDb`. They bind `$since` (an ISO time, usage, usageBase and pulls),
-   * `$scanCache` (usage, JSON array), `$native` (usage and usageBase, JSON array) and `$github`
-   * (pulls). `usageBase` returns base rows plus compact metadata rows for `joinUsage` to join with
-   * reduced cache rows in JS without passing `$scanCache` through SQLite. Columns are named in each
-   * query.
+   * `$scanCache` (usage, JSON array), `$native` (usage and usageBase, JSON array), optional
+   * `$hasCache` (usageBase, `0` skips cache-only metadata branches; `1` or unbound includes them),
+   * and `$github` (pulls). `usageBase` returns base rows plus compact metadata rows for `joinUsage`
+   * to join with reduced cache rows in JS without passing `$scanCache` through SQLite. Columns are
+   * named in each query.
    */
   readonly queries: {
     readonly usage: string;

@@ -2075,4 +2075,373 @@ describe("t3code session queries", () => {
       db.close();
     }
   });
+
+  it("usageBaseQuery gates cache-only metadata on $hasCache and shares materialized non_native_threads across branches", () => {
+    const db = createStateDb();
+    try {
+      db.exec(`
+        CREATE INDEX idx_pt_thread ON orchestration_v2_projection_provider_turns(thread_id);
+        CREATE INDEX idx_pt_pth ON orchestration_v2_projection_provider_turns(provider_thread_id);
+      `);
+      db.prepare(`INSERT INTO projection_projects VALUES (?, ?)`).run("p1", "/work/app");
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insPth = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)`,
+      );
+      const insTurn = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insRt = db.prepare(`INSERT INTO provider_session_runtime VALUES (?, ?, ?, ?)`);
+
+      // Non-native thread created before $since with multiple turns after $since, plus a subagent
+      insT.run(
+        "t-gem-old",
+        "p1",
+        "gemini",
+        "Gemini Old",
+        "2026-02-01T00:00:00Z",
+        "2026-03-05T02:00:00Z",
+        JSON.stringify({ modelSelection: { model: "gemini-2.5-pro" } }),
+      );
+      insT.run(
+        "t-gem-sub",
+        "p1",
+        "gemini",
+        "Gemini Sub",
+        "2026-03-05T00:30:00Z",
+        "2026-03-05T02:00:00Z",
+        JSON.stringify({
+          modelSelection: { model: "gemini-2.5-flash" },
+          worktreePath: "/work/wt-sub",
+          lineage: { parentThreadId: "t-gem-old", relationshipToParent: "subagent" },
+        }),
+      );
+      insT.run(
+        "t-claude",
+        "p1",
+        "claudeAgent",
+        "Claude",
+        "2026-03-05T00:00:00Z",
+        "2026-03-05T01:00:00Z",
+        JSON.stringify({ modelSelection: { model: "claude-opus" }, worktreePath: "/work/wt-c" }),
+      );
+      insPth.run("pth-gem-old", "t-gem-old", "gemini", JSON.stringify({ driver: "gemini" }));
+      insPth.run("pth-gem-sub", "t-gem-sub", "gemini", JSON.stringify({ driver: "gemini" }));
+      insPth.run(
+        "pth-claude",
+        "t-claude",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T00:00:00Z",
+          nativeThreadRef: { nativeId: "c-1", driver: "claudeAgent" },
+        }),
+      );
+      for (let i = 0; i < 4; i += 1) {
+        insTurn.run(
+          `turn-gem-${i}`,
+          "t-gem-old",
+          "pth-gem-old",
+          null,
+          `2026-03-05T00:0${i}:00Z`,
+          `2026-03-05T00:0${i}:30Z`,
+          "completed",
+          JSON.stringify({ turnTokenUsage: { inputTokens: 10 + i, outputTokens: 5 + i } }),
+        );
+      }
+      insTurn.run(
+        "turn-gem-sub",
+        "t-gem-sub",
+        "pth-gem-sub",
+        null,
+        "2026-03-05T00:31:00Z",
+        "2026-03-05T00:32:00Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 20, outputTokens: 8 } }),
+      );
+      insRt.run(
+        "claudeAgent",
+        "t-claude",
+        JSON.stringify({ resume: "c-resumed" }),
+        JSON.stringify({ cwd: "/work/resumed" }),
+      );
+
+      const sinceIso = "2026-03-05T00:00:00.000Z";
+      const sinceMs = Date.parse(sinceIso);
+      const normalize = (rows: readonly Record<string, unknown>[]) =>
+        rows
+          .map((row) =>
+            JSON.stringify(
+              Object.keys(row)
+                .sort()
+                .map((key) => [key, row[key] ?? null]),
+            ),
+          )
+          .sort();
+
+      // $hasCache = 0 skips meta_known, meta_resumed, and meta_folder while keeping exact empty-cache parity
+      const noCacheRows = db
+        .prepare(usageBaseQuery)
+        .all({ $since: sinceIso, $native: "[]", $hasCache: 0 }) as Record<string, unknown>[];
+      expect(
+        noCacheRows.some(
+          (r) => r.kind === "meta_known" || r.kind === "meta_resumed" || r.kind === "meta_folder",
+        ),
+      ).toBe(false);
+      expect(noCacheRows.filter((r) => r.kind === "turn" && r.provider === "gemini")).toHaveLength(
+        5,
+      );
+      expect(noCacheRows.find((r) => r.kind === "turn" && r.subagent === 1)?.threadId).toBe(
+        "t-gem-old",
+      );
+      expect(noCacheRows.some((r) => r.kind === "meta_gone")).toBe(true);
+
+      const expectedEmpty = db
+        .prepare(sessions.queries.usage)
+        .all({ $since: sinceIso, $native: "[]", $scanCache: "[]" });
+      expect(normalize(joinUsage(noCacheRows, sinceMs, []))).toEqual(normalize(expectedEmpty));
+
+      // $hasCache = 1 and unbound $hasCache both emit cache metadata and match populated-cache parity
+      const cacheRows = [
+        { s: "c-1", sub: 0, dir: "-work-wt-c", day: "2026-03-05", start: 1 },
+        { s: "c-resumed", sub: 0, dir: "-work-app", day: "2026-03-05", start: 1 },
+      ];
+      const expectedPopulated = db.prepare(sessions.queries.usage).all({
+        $since: sinceIso,
+        $native: "[]",
+        $scanCache: JSON.stringify(cacheRows),
+      });
+      const populatedParams: readonly Record<string, string | number>[] = [
+        { $since: sinceIso, $native: "[]", $hasCache: 1 },
+        { $since: sinceIso, $native: "[]" },
+      ];
+      for (const params of populatedParams) {
+        const rows = db.prepare(usageBaseQuery).all(params) as Record<string, unknown>[];
+        expect(rows.some((r) => r.kind === "meta_known")).toBe(true);
+        expect(rows.some((r) => r.kind === "meta_resumed")).toBe(true);
+        expect(rows.some((r) => r.kind === "meta_folder")).toBe(true);
+        expect(normalize(joinUsage(rows, sinceMs, cacheRows))).toEqual(
+          normalize(expectedPopulated),
+        );
+      }
+
+      // EXPLAIN QUERY PLAN verifies materialized non_native_threads CTE + indexed turn lookup
+      for (const [sql, params] of [
+        [sessions.queries.usage, { $since: sinceIso, $native: "[]", $scanCache: "[]" }],
+        [usageBaseQuery, { $since: sinceIso, $native: "[]", $hasCache: 0 }],
+      ] as const) {
+        const details = (
+          db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(params) as { detail: string }[]
+        ).map((row) => row.detail);
+        expect(details).toContain("MATERIALIZE non_native_threads");
+        expect(details).toContainEqual(
+          expect.stringMatching(/SEARCH pt USING INDEX idx_pt_thread/u),
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("titlesQuery and lineageQuery deduplicate disjoint native_threads via UNION ALL and PK-lookup threads", () => {
+    const db = createStateDb();
+    try {
+      db.exec(`
+        CREATE INDEX idx_pt_pth ON orchestration_v2_projection_provider_turns(provider_thread_id);
+      `);
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insPth = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)`,
+      );
+      const insTurn = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      // Thread with duplicate claudeAgent provider threads naming the same nativeId
+      insT.run(
+        "t-c",
+        null,
+        "claudeAgent",
+        "Claude Dup",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T01:00:00Z",
+        JSON.stringify({ lineage: { parentThreadId: "t-root", relationshipToParent: "fork" } }),
+      );
+      insPth.run(
+        "pth-c-1",
+        "t-c",
+        "claudeAgent",
+        JSON.stringify({ nativeThreadRef: { nativeId: "c-dup", driver: "claudeAgent" } }),
+      );
+      insPth.run(
+        "pth-c-2",
+        "t-c",
+        "claudeAgent",
+        JSON.stringify({ nativeThreadRef: { nativeId: "c-dup", driver: "claudeAgent" } }),
+      );
+
+      // Thread with two Pi provider threads pointing at the same session file
+      insT.run(
+        "t-pi",
+        null,
+        "pi-inst",
+        "Pi Dup",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T02:00:00Z",
+        "{}",
+      );
+      insPth.run(
+        "pth-pi-1",
+        "t-pi",
+        "pi-inst",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/dup.jsonl", driver: "pi" } }),
+      );
+      insPth.run(
+        "pth-pi-2",
+        "t-pi",
+        "pi-inst",
+        JSON.stringify({ nativeThreadRef: { driver: "pi" } }),
+      );
+      insTurn.run(
+        "turn-pi-2",
+        "t-pi",
+        "pth-pi-2",
+        null,
+        "2026-03-01T00:10:00Z",
+        "2026-03-01T00:11:00Z",
+        "completed",
+        JSON.stringify({ nativeThreadRef: { nativeId: "/pi/dup.jsonl", driver: "pi" } }),
+      );
+
+      expect(db.prepare(sessions.queries.titles).all()).toEqual([
+        { provider: "claudeAgent", id: "c-dup", title: "Claude Dup", at: "2026-03-01T01:00:00Z" },
+        { provider: "pi", id: "/pi/dup.jsonl", title: "Pi Dup", at: "2026-03-01T02:00:00Z" },
+      ]);
+      expect(db.prepare(sessions.queries.lineage).all()).toEqual([
+        {
+          provider: "claudeAgent",
+          id: "c-dup",
+          named: 1,
+          thread: "t-c",
+          title: "Claude Dup",
+          at: "2026-03-01T01:00:00Z",
+          opener: "t-root",
+          relation: "fork",
+        },
+        {
+          provider: "pi",
+          id: "/pi/dup.jsonl",
+          named: 1,
+          thread: "t-pi",
+          title: "Pi Dup",
+          at: "2026-03-01T02:00:00Z",
+          opener: null,
+          relation: null,
+        },
+      ]);
+
+      // Verify EXPLAIN QUERY PLAN uses CO-ROUTINE native_threads with UNION ALL + PK lookup on t
+      for (const sql of [sessions.queries.titles, sessions.queries.lineage]) {
+        const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as {
+          id: number;
+          parent: number;
+          detail: string;
+        }[];
+        const details = plan.map((row) => row.detail);
+        expect(details).toContain("CO-ROUTINE native_threads");
+        expect(details).toContainEqual(
+          expect.stringMatching(
+            /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/u,
+          ),
+        );
+        // native_threads itself uses UNION ALL (not MERGE (UNION))
+        const nativeNode = plan.find((row) => row.detail === "CO-ROUTINE native_threads")!;
+        const nativeChildren = plan
+          .filter((row) => row.parent === nativeNode.id)
+          .map((row) => row.detail);
+        expect(nativeChildren).not.toContainEqual(expect.stringMatching(/MERGE \(UNION\)/u));
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("LINKS parses each PR payload with jsonb once in a streaming co-routine and skips non-object elements", () => {
+    const db = createStateDb();
+    try {
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "t-pr-mixed",
+        null,
+        "codex",
+        "Mixed PR array",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T02:00:00Z",
+        JSON.stringify({
+          modelSelection: { model: "gpt-5" },
+          pullRequests: [
+            null,
+            123,
+            "not-an-object",
+            true,
+            [],
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 77,
+              source: "agent",
+              linkedAt: "2026-03-01T01:00:00Z",
+              snapshot: {
+                state: "open",
+                syncedAt: "2026-03-01T01:05:00Z",
+                author: { login: "maxi" },
+              },
+            },
+          ],
+        }).replace("github.com", "\\u0067ithub.com"),
+      );
+
+      expect(db.prepare(sessions.queries.pullKeys).all()).toEqual([
+        { repo: "org/repo", number: 77, state: "open", synced: "2026-03-01T01:05:00Z" },
+      ]);
+      expect(
+        db.prepare(sessions.queries.pulls).all({ $since: "2026-03-01T00:00:00Z", $github: "[]" }),
+      ).toEqual([
+        expect.objectContaining({
+          provider: "codex",
+          model: "gpt-5",
+          repo: "org/repo",
+          state: "open",
+        }),
+      ]);
+
+      for (const [sql, params] of [
+        [sessions.queries.pullKeys, {}],
+        [sessions.queries.pulls, { $since: "2026-03-01T00:00:00Z", $github: "[]" }],
+      ] as const) {
+        const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(params) as {
+          id: number;
+          parent: number;
+          detail: string;
+        }[];
+        const linksNode = plan.find((row) => row.detail === "MATERIALIZE links")!;
+        expect(linksNode).toBeDefined();
+        const linksChildren = plan
+          .filter((row) => row.parent === linksNode.id)
+          .map((row) => row.detail);
+        expect(linksChildren).toContainEqual(expect.stringMatching(/^CO-ROUTINE /u));
+        expect(linksChildren).not.toContainEqual(expect.stringMatching(/^MATERIALIZE /u));
+
+        const ops = db.prepare(`EXPLAIN ${sql}`).all(params) as { opcode: string; p4: string }[];
+        const jsonbOps = ops.filter((op) => op.p4 === "jsonb(1)");
+        expect(jsonbOps).toHaveLength(1);
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
