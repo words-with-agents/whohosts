@@ -55,7 +55,9 @@ const FOLDER = (path: string) =>
 const USAGE_SHARED_CTES = `pth_parsed AS MATERIALIZED (SELECT pth.provider_thread_id, pth.thread_id,
   pth.provider, ${providerDriver("pth")} AS driver, ${NATIVE_ID} AS native_id,
   json_extract(pth.payload_json, '$.createdAt') AS pth_created
-FROM orchestration_v2_projection_provider_threads pth),
+FROM orchestration_v2_projection_provider_threads pth
+WHERE pth.provider NOT IN ('codex', 'grok', 'copilot', 'opencode')
+  OR pth.payload_json GLOB '*"pi"*' OR pth.payload_json GLOB '*\\u*'),
 pi_thread_keys AS MATERIALIZED (SELECT DISTINCT thread_id, provider
 FROM pth_parsed WHERE driver = 'pi'),
 parent_claude AS MATERIALIZED (SELECT thread_id, native_id FROM (
@@ -106,7 +108,8 @@ WHERE pth.provider = '${CLAUDE}' AND pth.native_id IS NOT NULL
   AND pth.native_id NOT IN (SELECT value FROM json_each($native))),
 gone_sessions AS (SELECT g.*,
   row_number() OVER (PARTITION BY g.id ORDER BY g.created, g.provider_thread_id) AS first_row,
-  sum(coalesce(cp.n, 0)) OVER (PARTITION BY g.id) AS compactions
+  sum(coalesce(cp.n, 0)) OVER (PARTITION BY g.id ORDER BY g.created, g.provider_thread_id
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS compactions
 FROM claude g
 LEFT JOIN compactions_by_pth cp ON cp.thread_id = g.thread_id
   AND cp.provider_thread_id = g.provider_thread_id
@@ -241,7 +244,8 @@ SELECT 'meta_gone', g.provider, g.created, g.model, g.cwd, g.subagent,
   NULL, NULL, NULL, NULL, NULL, g.total_compactions, NULL, NULL, NULL, NULL, g.id
 FROM (SELECT c.*,
   row_number() OVER (PARTITION BY c.id ORDER BY c.created, c.provider_thread_id) AS first_row,
-  sum(c.compactions) OVER (PARTITION BY c.id) AS total_compactions
+  sum(c.compactions) OVER (PARTITION BY c.id ORDER BY c.created, c.provider_thread_id
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total_compactions
 FROM claude_base c) g
 WHERE g.first_row = 1 AND g.created >= $since
 UNION ALL
@@ -583,25 +587,27 @@ ORDER BY named, at, id`;
 
 const FIELD = (name: string, path: string) => `json_extract(pr_b, '$.${path}') AS ${name}`;
 
+const PR_FIELDS = [
+  ["host", "host"],
+  ["repo", "repository"],
+  ["number", "number"],
+  ["source", "source"],
+  ["linked", "linkedAt"],
+  ["state", "snapshot.state"],
+  ["synced", "snapshot.syncedAt"],
+  ["merged", "snapshot.mergedAt"],
+  ["closed", "snapshot.closedAt"],
+  ["author", "snapshot.author.login"],
+]
+  .map(([name, path]) => FIELD(name!, path!))
+  .join(",\n  ");
+
 // Every link of a pull request to a thread; the first link and the latest copy of each; the author
 // most of them name; and the filter that keeps the machine's own, opened before they were linked.
 // `LIMIT -1 OFFSET 0` keeps the inner select a streaming co-routine so `jsonb(pr.value)` runs once
 // per PR without materializing every PR payload into a second temp B-tree.
 const LINKS = `WITH links AS MATERIALIZED (SELECT thread, provider, model, origin, started,
-  ${[
-    ["host", "host"],
-    ["repo", "repository"],
-    ["number", "number"],
-    ["source", "source"],
-    ["linked", "linkedAt"],
-    ["state", "snapshot.state"],
-    ["synced", "snapshot.syncedAt"],
-    ["merged", "snapshot.mergedAt"],
-    ["closed", "snapshot.closedAt"],
-    ["author", "snapshot.author.login"],
-  ]
-    .map(([name, path]) => FIELD(name!, path!))
-    .join(",\n  ")}
+  ${PR_FIELDS}
 FROM (SELECT t.thread_id AS thread, t.default_provider AS provider,
   json_extract(t.payload_json, '$.modelSelection.model') AS model,
   json_extract(t.payload_json, '$.historyOrigin') AS origin, t.created_at AS started,
@@ -718,8 +724,30 @@ FROM classified p`;
 
 /**
  * The GitHub pull requests the store counts, as `owner/repo`, number, and T3's last state and when
- * T3 saw it, for `loadsheet usage --github` to ask GitHub about. Binds no parameter.
+ * T3 saw it, for `loadsheet usage --github` to ask GitHub about. Binds no parameter. Uses its own
+ * lean `links` CTE that parses each thread payload once via `jsonb_extract` and skips thread
+ * metadata fields only `pullsQuery` reads, while keeping identical window ordering for NULLs.
  */
-export const pullKeysQuery = `${LINKS}
-SELECT f.repo, f.number, l.state, l.synced FROM first f JOIN latest l ON ${LATEST}
-WHERE ${OWN} AND f.host = 'github.com'`;
+export const pullKeysQuery = `WITH links AS MATERIALIZED (SELECT
+  ${PR_FIELDS}
+FROM (SELECT CASE WHEN pr.type = 'object' THEN jsonb(pr.value) END AS pr_b
+FROM (SELECT jsonb_extract(payload_json, '$.pullRequests') AS prs
+  FROM orchestration_v2_projection_threads LIMIT -1 OFFSET 0) t,
+  json_each(t.prs) pr
+WHERE typeof(t.prs) = 'blob' AND json_array_length(t.prs) > 0
+LIMIT -1 OFFSET 0)),
+first AS (SELECT host, repo, number, source, linked FROM (
+  SELECT host, repo, number, source, linked,
+    row_number() OVER (PARTITION BY host, repo, number ORDER BY linked) AS n
+  FROM links WHERE host = 'github.com') WHERE n = 1),
+latest AS MATERIALIZED (SELECT host, repo, number, state, synced, merged, closed, author FROM (
+  SELECT host, repo, number, state, synced, merged, closed, author,
+    row_number() OVER (PARTITION BY host, repo, number ORDER BY synced DESC) AS n
+  FROM links) WHERE n = 1),
+me AS (SELECT author FROM latest WHERE author IS NOT NULL
+  GROUP BY author ORDER BY count(*) DESC LIMIT 1)
+SELECT f.repo, f.number, l.state, l.synced FROM first f
+JOIN latest l ON l.host IS f.host AND l.repo IS f.repo AND l.number IS f.number
+WHERE f.source IS NOT 'manual'
+  AND (l.author IS NULL OR l.author = (SELECT author FROM me))
+  AND NOT coalesce(l.state IN ('merged', 'closed') AND f.linked > coalesce(l.merged, l.closed), 0)`;
