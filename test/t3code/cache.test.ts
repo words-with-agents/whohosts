@@ -399,4 +399,83 @@ describe("reduceScanCache", () => {
     expect(compact).toEqual(pretty);
     expect(compact.find((row) => row.model)).toMatchObject({ u: 25, c: 45, o: 65, n: 3 });
   });
+
+  it("handles out-of-order records, duplicate model entries, store growth, and 0%/50%/100% listed sets", () => {
+    const base = Date.UTC(2026, 10, 21, 9, 0, 0);
+    // Out-of-order records inside a file using duplicate model indices (0 and 1 both "claude-x")
+    // plus >300 compact records across files to exercise RecordStore.grow() and 0%/50%/100% native sets.
+    const rawFiles: Record<string, unknown> = {
+      "/home/me/.claude/projects/-app/unsorted.jsonl": {
+        p: "claude",
+        r: [
+          // 10 minutes after base, model index 1 ("claude-x"): should trigger rewrite after base (index 0)
+          [base + 600_000, 1, 0, 10, 0, 100, 5, 0, "k-late", 0, 0, null, null, 20, 1],
+          // Earliest record arrives second in file, model index 0 ("claude-x")
+          [base, 0, 0, 5, 0, 50, 2, 0, "k-early", 0, 0, null, null, 10, 1],
+          // 20 minutes after base, model index 2 ("claude-y"): different model -> no rewrite
+          [base + 1_200_000, 2, 0, 7, 0, 80, 3, 0, "k-other", 0, 0, null, null, 0, 1],
+        ],
+        t: [],
+      },
+    };
+    const allIds = ["unsorted"];
+    for (let f = 0; f < 4; f += 1) {
+      const id = `bulk-${f}`;
+      allIds.push(id);
+      const recs: unknown[] = [];
+      for (let r = 0; r < 100; r += 1) {
+        // First 10 keys of bulk-1..3 duplicate bulk-0 with higher u counter; 1 key has escaped quote
+        const dup = f > 0 && r < 10;
+        const key = r === 5 ? `esc"key-${dup ? 0 : f}` : `k-${dup ? 0 : f}-${r}`;
+        recs.push([base + (f + 1) * 3_600_000 + r * 1000, 0, 0, f + 1, 0, 0, 1, 0, key, 0, 0]);
+      }
+      rawFiles[`/home/me/.claude/projects/-app/${id}.jsonl`] = { p: "claude", r: recs, t: [] };
+    }
+
+    const doc = {
+      files: rawFiles,
+      version: 18,
+      models: ["claude-x", "claude-x", "claude-y"],
+      sessions: ["s"],
+    };
+    const openedCompact = openScanCache(bytesOf(JSON.stringify(doc)));
+    const openedPretty = openScanCache(bytesOf(JSON.stringify(doc, null, 2)));
+
+    // 0% listed: compact and pretty agree exactly; unsorted file merges model 0 & 1 and computes rw=80
+    const opts0 = {
+      provider: "claude",
+      file: claudeCacheFile,
+      gap,
+      native: new Set<string>(),
+      rewrites: true,
+      hours: true,
+    };
+    const rows0 = reduceScanCache(openedCompact, opts0);
+    expect(rows0).toEqual(reduceScanCache(openedPretty, opts0));
+    const unsortedX = rows0.find((r) => r.s === "unsorted" && r.model === "claude-x");
+    const unsortedY = rows0.find((r) => r.s === "unsorted" && r.model === "claude-y");
+    expect(unsortedX).toMatchObject({ u: 15, w: 150, w1h: 30, rw: 80, n: 2, a: 0 });
+    expect(unsortedY).toMatchObject({ u: 7, w: 80, rw: 0, n: 1, a: 0 });
+    // bulk-0's 10 duplicated keys merge max(u) = 4 from bulk-3, remaining 90 keys keep u = 1
+    const bulk0 = rows0.find((r) => r.s === "bulk-0" && r.model === "claude-x");
+    expect(bulk0).toMatchObject({ u: 10 * 4 + 90 * 1, n: 100 });
+
+    // ~50% listed (bulk-0 and bulk-1 listed): bulk-2 and bulk-3 drop the 10 keys shared with bulk-0
+    const optsHalf = { ...opts0, native: new Set(["bulk-0", "bulk-1"]) };
+    const rowsHalf = reduceScanCache(openedCompact, optsHalf);
+    expect(rowsHalf).toEqual(reduceScanCache(openedPretty, optsHalf));
+    expect(rowsHalf.some((r) => r.s === "bulk-0" || r.s === "bulk-1")).toBe(false);
+    expect(rowsHalf.find((r) => r.s === "bulk-2" && r.model === "claude-x")).toMatchObject({
+      u: 90 * 3,
+      n: 90,
+    });
+    expect(rowsHalf.find((r) => r.s === "bulk-3" && r.model === "claude-x")).toMatchObject({
+      u: 90 * 4,
+      n: 90,
+    });
+
+    // 100% listed: returns empty array immediately
+    const rowsAll = reduceScanCache(openedCompact, { ...opts0, native: new Set(allIds) });
+    expect(rowsAll).toEqual([]);
+  });
 });

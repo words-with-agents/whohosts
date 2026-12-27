@@ -2444,4 +2444,307 @@ describe("t3code session queries", () => {
       db.close();
     }
   });
+
+  it("lean pullKeysQuery preserves NULL-ordering and author-election parity with pullsQuery", () => {
+    const db = createStateDb();
+    try {
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      // GitLab PRs determine `me` = "maxi" (3 gitlab links vs 2 other github links)
+      insT.run(
+        "t-gitlab",
+        null,
+        "codex",
+        "GitLab PRs",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T05:00:00Z",
+        JSON.stringify({
+          pullRequests: [1, 2, 3].map((number) => ({
+            host: "gitlab.com",
+            repository: "org/gl",
+            number,
+            source: "auto",
+            linkedAt: `2026-03-01T0${number}:00:00Z`,
+            snapshot: {
+              state: "open",
+              syncedAt: `2026-03-01T0${number}:30:00Z`,
+              author: { login: "maxi" },
+            },
+          })),
+        }),
+      );
+      // PR #10 has two links: one with linkedAt="" (manual) and one with linkedAt=NULL (auto).
+      // ORDER BY linked puts NULL before "", so the NULL (auto) link MUST win first_row!
+      // For syncedAt DESC, "" > NULL, so the "" syncedAt (closed) link MUST win latest!
+      insT.run(
+        "t-null-order-1",
+        null,
+        "codex",
+        "Null order 1",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T02:00:00Z",
+        JSON.stringify({
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 10,
+              source: "manual",
+              linkedAt: "",
+              snapshot: { state: "open", syncedAt: null, author: { login: "maxi" } },
+            },
+          ],
+        }),
+      );
+      insT.run(
+        "t-null-order-2",
+        null,
+        "codex",
+        "Null order 2",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T03:00:00Z",
+        JSON.stringify({
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 10,
+              source: "auto",
+              linkedAt: null,
+              snapshot: { state: "closed", syncedAt: "", author: { login: "maxi" } },
+            },
+          ],
+        }),
+      );
+      // PR #11 belongs to "other" -> excluded because `me` is "maxi" from GitLab PRs
+      // PR #12 has author=null -> included; PR #13 linked after merged -> excluded
+      insT.run(
+        "t-filters",
+        null,
+        "codex",
+        "Filters",
+        "2026-03-01T00:00:00Z",
+        "2026-03-01T04:00:00Z",
+        JSON.stringify({
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 11,
+              source: "auto",
+              linkedAt: "2026-03-01T01:00:00Z",
+              snapshot: {
+                state: "open",
+                syncedAt: "2026-03-01T02:00:00Z",
+                author: { login: "other" },
+              },
+            },
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 12,
+              source: "auto",
+              linkedAt: "2026-03-01T01:00:00Z",
+              snapshot: { state: "open", syncedAt: "2026-03-01T02:00:00Z", author: null },
+            },
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number: 13,
+              source: "auto",
+              linkedAt: "2026-03-01T03:00:00Z",
+              snapshot: {
+                state: "merged",
+                syncedAt: "2026-03-01T04:00:00Z",
+                mergedAt: "2026-03-01T02:00:00Z",
+                author: { login: "maxi" },
+              },
+            },
+          ],
+        }),
+      );
+
+      const keys = db.prepare(sessions.queries.pullKeys).all();
+      expect(keys).toEqual([
+        { repo: "org/repo", number: 10, state: "closed", synced: "" },
+        { repo: "org/repo", number: 12, state: "open", synced: "2026-03-01T02:00:00Z" },
+      ]);
+
+      // Verify exact parity on (repo, state) for non-null linked PRs with pullsQuery
+      const pulls = db
+        .prepare(sessions.queries.pulls)
+        .all({ $since: "2026-03-01T00:00:00Z", $github: "[]" }) as {
+        repo: string;
+        state: string;
+      }[];
+      expect(pulls.map((p) => [p.repo, p.state])).toEqual([
+        ["org/repo", "open"],
+        ["org/gl", "open"],
+        ["org/gl", "open"],
+        ["org/gl", "open"],
+      ]);
+
+      // Lean pullKeysQuery skips unused thread fields and parses payload_json once via jsonb_extract
+      expect(sessions.queries.pullKeys).not.toContain("modelSelection");
+      expect(sessions.queries.pullKeys).not.toContain("historyOrigin");
+      const ops = db.prepare(`EXPLAIN ${sessions.queries.pullKeys}`).all() as { p4: string }[];
+      expect(ops.filter((op) => op.p4?.startsWith("jsonb_extract("))).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("USAGE_SHARED_CTES skips plain native providers in pth_parsed while keeping pi/\\u/claude and merges meta_gone window sorts", () => {
+    const db = createStateDb();
+    try {
+      db.prepare(`INSERT INTO projection_projects VALUES (?, ?)`).run("p1", "/work/app");
+      const insT = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insPth = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)`,
+      );
+      const insTurn = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insItem = db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?)`,
+      );
+
+      // Plain codex/grok/copilot/opencode rows (skipped by pth_parsed prefilter)
+      for (const prov of ["codex", "grok", "copilot", "opencode"]) {
+        insT.run(
+          `t-${prov}`,
+          "p1",
+          prov,
+          prov,
+          "2026-03-05T01:00:00Z",
+          "2026-03-05T02:00:00Z",
+          "{}",
+        );
+        insPth.run(
+          `pth-${prov}`,
+          `t-${prov}`,
+          prov,
+          JSON.stringify({ nativeThreadRef: { nativeId: `n-${prov}`, driver: prov } }),
+        );
+      }
+
+      // Non-native thread that also has a codex-named pth with literal driver "pi" and a grok-named
+      // pth with unicode-escaped driver "\u0070i" — both MUST still be recognized as pi so their
+      // compactions are excluded from non_pi_compactions!
+      insT.run(
+        "t-gem",
+        "p1",
+        "gemini",
+        "Gemini",
+        "2026-03-05T01:00:00Z",
+        "2026-03-05T02:00:00Z",
+        JSON.stringify({ modelSelection: { model: "gemini-3-pro" } }),
+      );
+      insPth.run("pth-gem", "t-gem", "gemini", JSON.stringify({ driver: "gemini" }));
+      insPth.run(
+        "pth-codex-pi",
+        "t-gem",
+        "codex",
+        JSON.stringify({ nativeThreadRef: { driver: "pi", nativeId: "/pi/a.jsonl" } }),
+      );
+      insPth.run(
+        "pth-grok-pi-esc",
+        "t-gem",
+        "grok",
+        '{"driver":"\\u0070i","nativeThreadRef":{"nativeId":"/pi/b.jsonl"}}',
+      );
+      insTurn.run(
+        "turn-gem",
+        "t-gem",
+        "pth-gem",
+        null,
+        "2026-03-05T01:10:00Z",
+        "2026-03-05T01:11:00Z",
+        "completed",
+        JSON.stringify({ turnTokenUsage: { inputTokens: 100, outputTokens: 20 } }),
+      );
+      insItem.run("t-gem", "pth-gem", "turn-gem", "compaction", "{}");
+      insItem.run("t-gem", "pth-codex-pi", null, "compaction", "{}");
+      insItem.run("t-gem", "pth-grok-pi-esc", null, "compaction", "{}");
+
+      // Multi-pth gone Claude session with compactions on both rows to verify merged window sum
+      insT.run(
+        "t-claude",
+        "p1",
+        "claudeAgent",
+        "Claude",
+        "2026-03-05T01:00:00Z",
+        "2026-03-05T02:00:00Z",
+        JSON.stringify({ modelSelection: { model: "claude-opus" } }),
+      );
+      insPth.run(
+        "pth-c-2",
+        "t-claude",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T01:05:00Z",
+          nativeThreadRef: { nativeId: "c-merged", driver: "claudeAgent" },
+        }),
+      );
+      insPth.run(
+        "pth-c-1",
+        "t-claude",
+        "claudeAgent",
+        JSON.stringify({
+          createdAt: "2026-03-05T01:00:00Z",
+          nativeThreadRef: { nativeId: "c-merged", driver: "claudeAgent" },
+        }),
+      );
+      insItem.run("t-claude", "pth-c-1", null, "compaction", "{}");
+      insItem.run("t-claude", "pth-c-2", null, "compaction", "{}");
+      insItem.run("t-claude", "pth-c-2", null, "compaction", "{}");
+
+      const sinceIso = "2026-03-05T00:00:00Z";
+      const sinceMs = Date.parse(sinceIso);
+      const normalize = (rows: readonly Record<string, unknown>[]) =>
+        rows
+          .map((row) =>
+            JSON.stringify(
+              Object.keys(row)
+                .sort()
+                .map((key) => [key, row[key] ?? null]),
+            ),
+          )
+          .sort();
+
+      const usageRows = db
+        .prepare(sessions.queries.usage)
+        .all({ $since: sinceIso, $native: "[]", $scanCache: "[]" }) as Record<string, unknown>[];
+      const baseRows = db
+        .prepare(usageBaseQuery)
+        .all({ $since: sinceIso, $native: "[]", $hasCache: 0 }) as Record<string, unknown>[];
+      const joined = joinUsage(baseRows, sinceMs, []);
+      expect(normalize(joined)).toEqual(normalize(usageRows));
+
+      // Only the non-pi compaction counts on t-gem (codex-pi and grok-pi-esc compactions excluded)
+      expect(joined.find((r) => r.kind === "thread" && r.provider === "gemini")?.compactions).toBe(
+        1,
+      );
+      // Gone Claude session keeps earliest pth timestamp and sums all 3 compactions across partition
+      expect(joined.find((r) => r.kind === "thread" && r.provider === "claudeAgent")).toMatchObject(
+        { at: "2026-03-05T01:00:00Z", compactions: 3 },
+      );
+
+      // EXPLAIN QUERY PLAN verifies aligned window specs merge into 1 sort (2 total ORDER BY temp B-trees:
+      // 1 for parent_claude + 1 merged for meta_gone / gone_sessions)
+      for (const [sql, params] of [
+        [usageBaseQuery, { $since: sinceIso, $native: "[]", $hasCache: 0 }],
+        [sessions.queries.usage, { $since: sinceIso, $native: "[]", $scanCache: "[]" }],
+      ] as const) {
+        const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(params) as { detail: string }[];
+        const orderSorts = plan.filter((r) => r.detail === "USE TEMP B-TREE FOR ORDER BY");
+        expect(orderSorts).toHaveLength(2);
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
