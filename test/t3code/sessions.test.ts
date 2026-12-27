@@ -2747,4 +2747,132 @@ describe("t3code session queries", () => {
       db.close();
     }
   });
+
+  it("piSessionsQuery deduplicates Pi turn token usage extraction across turnTokenUsage, tokenUsage, and scalar/null edge cases", () => {
+    const db = createStateDb();
+    try {
+      db.prepare(`INSERT INTO projection_projects VALUES (?, ?)`).run("p1", "/work/pi");
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "t-pi",
+        "p1",
+        "pi-inst",
+        "Pi edge cases",
+        "2026-03-01T00:00:00Z",
+        "2026-03-02T00:00:00Z",
+        JSON.stringify({ modelSelection: { model: "pi-default" } }),
+      );
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)`,
+      ).run(
+        "pth-pi",
+        "t-pi",
+        "pi-inst",
+        JSON.stringify({
+          createdAt: "2026-03-01T00:00:00Z",
+          nativeThreadRef: { nativeId: "/pi/edge.jsonl", driver: "pi" },
+        }),
+      );
+
+      const insTurn = db.prepare(
+        `INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const cases: [string, string | null, Record<string, number | null>][] = [
+        [
+          "2026-03-02T00:01:00Z",
+          JSON.stringify({
+            turnTokenUsage: {
+              inputTokens: 100,
+              cachedInputTokens: 40,
+              cacheCreationTokens: 10,
+              outputTokens: 25,
+              reasoningTokens: 5,
+            },
+            tokenUsage: { inputTokens: 999 },
+          }),
+          { input: 100, cacheRead: 40, cacheWrite: 10, output: 25, reasoning: 5 },
+        ],
+        [
+          "2026-03-02T00:02:00Z",
+          JSON.stringify({
+            tokenUsage: {
+              inputTokens: 80,
+              cachedInputTokens: 30,
+              cacheCreationTokens: 8,
+              outputTokens: 20,
+              reasoningTokens: 4,
+            },
+          }),
+          { input: 80, cacheRead: 30, cacheWrite: 8, output: 20, reasoning: 4 },
+        ],
+        [
+          "2026-03-02T00:03:00Z",
+          JSON.stringify({
+            turnTokenUsage: null,
+            tokenUsage: { inputTokens: 30, outputTokens: 6 },
+          }),
+          { input: 30, cacheRead: null, cacheWrite: null, output: 6, reasoning: null },
+        ],
+        [
+          "2026-03-02T00:04:00Z",
+          JSON.stringify({ turnTokenUsage: 123, tokenUsage: { inputTokens: 40 } }),
+          { input: 40, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        ],
+        [
+          "2026-03-02T00:05:00Z",
+          JSON.stringify({ turnTokenUsage: [], tokenUsage: { inputTokens: 50 } }),
+          { input: 50, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        ],
+        [
+          "2026-03-02T00:06:00Z",
+          JSON.stringify({
+            turnTokenUsage: '{"inputTokens":999}',
+            tokenUsage: { inputTokens: 60 },
+          }),
+          { input: 60, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        ],
+        [
+          "2026-03-02T00:07:00Z",
+          JSON.stringify({ turnTokenUsage: "bad", tokenUsage: '{"inputTokens":888}' }),
+          { input: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        ],
+        [
+          "2026-03-02T00:08:00Z",
+          JSON.stringify({ turnTokenUsage: "bad", tokenUsage: "also-bad" }),
+          { input: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        ],
+        [
+          "2026-03-02T00:09:00Z",
+          JSON.stringify({ turnTokenUsage: {}, tokenUsage: { inputTokens: 70 } }),
+          { input: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        ],
+        [
+          "2026-03-02T00:10:00Z",
+          null,
+          { input: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        ],
+      ];
+
+      cases.forEach(([ts, payload], index) => {
+        insTurn.run(`turn-${index}`, "t-pi", "pth-pi", null, ts, ts, "completed", payload);
+      });
+
+      const rows = db
+        .prepare(sessions.queries.piSessions)
+        .all({ $since: "2026-03-02T00:00:00Z" }) as Record<string, unknown>[];
+      const turns = rows.filter((row) => row.kind === "turn");
+      expect(turns).toHaveLength(cases.length);
+      cases.forEach(([, , expected], index) => {
+        expect(turns[index]).toMatchObject(expected);
+      });
+
+      const plan = db
+        .prepare(`EXPLAIN QUERY PLAN ${sessions.queries.piSessions}`)
+        .all({ $since: "2026-03-02T00:00:00Z" }) as { detail: string }[];
+      expect(plan.some((row) => row.detail.startsWith("CO-ROUTINE"))).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -1,4 +1,4 @@
-import { hosts, type Host, type HostPaths } from "./host.ts";
+import type { Host, HostPaths } from "./host.ts";
 import { t3codeAdapter } from "./t3code/index.ts";
 
 /** A thread that names a worktree, as the host's state records it. */
@@ -108,5 +108,4 @@ export interface Adapter {
 
 export const adapters: readonly Adapter[] = [t3codeAdapter];
 
-/** The agents and every adapter's host, for `detectHost(env, { hosts: allHosts })`. */
-export const allHosts: readonly Host[] = [...hosts, ...adapters.map((adapter) => adapter.host)];
+export { allHosts } from "./index.ts";
