@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { adapters, allHosts } from "../../src/adapters.ts";
+import { adapterInfo as rootAdapterInfo } from "../../src/index.ts";
+import { adapterInfo, adapters, allHosts } from "../../src/adapters.ts";
 import { t3code, t3codeAdapter, t3Paths } from "../../src/t3code/index.ts";
 
 describe("t3code adapter", () => {
@@ -19,6 +20,20 @@ describe("t3code adapter", () => {
       runtimeVersions: "/home/u/.t3/runtime/versions",
       tools: { "antigravity-acp": "/home/u/.t3/tools/antigravity-acp" },
     });
+  });
+
+  it("lists each adapter's host, folders and capabilities without its readers", () => {
+    expect(adapterInfo).toBe(rootAdapterInfo);
+    expect(adapterInfo.map((info) => [info.host, info.state, info.sessions])).toStrictEqual(
+      adapters.map((adapter) => [
+        adapter.host,
+        adapter.state !== undefined,
+        adapter.sessions !== undefined,
+      ]),
+    );
+    for (const [index, info] of adapterInfo.entries())
+      expect(info.paths("/home/u")).toStrictEqual(adapters[index]!.paths("/home/u"));
+    expect(adapterInfo[0]!.paths("/home/u").stateDb).toBe("/home/u/.t3/userdata/statev2.sqlite");
   });
 
   it("labels each standalone cache row with the requested provider from the first day on", () => {

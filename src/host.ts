@@ -31,6 +31,17 @@ export interface HostPaths {
   readonly tools?: Readonly<Record<string, string>>;
 }
 
+/** An adapter's host and folders, and what it can read, without the code that reads it. */
+export interface AdapterInfo {
+  readonly host: Host;
+  /** Where the host keeps its files under `home`, an absolute folder. */
+  paths(home: string): HostPaths;
+  /** Whether the adapter has `state`. */
+  readonly state: boolean;
+  /** Whether the adapter has `sessions`. */
+  readonly sessions: boolean;
+}
+
 /** One coding-agent host: a CLI or app that runs a model, or a wrapper that starts those. */
 export interface Host {
   /** The id the `skills` CLI gives the agent; the wrapper's own slug for a wrapper. */
