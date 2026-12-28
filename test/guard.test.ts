@@ -28,13 +28,21 @@ describe("the adapter stays in its folder", () => {
       'adapters.ts: import { t3codeAdapter } from "./t3code/index.ts";',
       "adapters.ts: export const adapters: readonly Adapter[] = [t3codeAdapter];",
       'index.ts: import { t3code } from "./t3code/host.ts";',
+      'index.ts: import { t3HostPaths } from "./t3code/paths.ts";',
       "index.ts: export const allHosts: readonly Host[] = [...hosts, t3code];",
+      "index.ts: { host: t3code, paths: t3HostPaths, state: true, sessions: true },",
     ]);
   });
 
   it("keeps the root entry free of T3 SQLite queries and scan-cache code", () => {
     const rootClosure = closure(join(src, "index.ts")).map((file) => file.slice(src.length + 1));
-    expect(rootClosure.sort()).toEqual(["detect.ts", "host.ts", "index.ts", "t3code/host.ts"]);
+    expect(rootClosure.sort()).toEqual([
+      "detect.ts",
+      "host.ts",
+      "index.ts",
+      "t3code/host.ts",
+      "t3code/paths.ts",
+    ]);
 
     const distEntry = join(root, "dist", "index.mjs");
     if (existsSync(distEntry)) {

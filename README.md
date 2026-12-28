@@ -49,7 +49,7 @@ readHookPayload(JSON.parse(stdin)).files; // the files an edit wrote
 
 ### `whohosts/adapters`
 
-The adapters, and the agents plus their wrappers in one list. Each adapter has a `host` and `paths(home)`, which returns a `HostPaths` (`home`, `worktrees`, `stateDb`, `legacyStateDb`, `scratch`, `runtimeVersions`, and named `tools`), so a consumer never imports an adapter's own folder.
+The adapters, and the agents plus their wrappers in one list. Each adapter has a `host` and `paths(home)`, which returns a `HostPaths` (`home`, `worktrees`, `stateDb`, `legacyStateDb`, `scratch`, `runtimeVersions`, and named `tools`), so a consumer never imports an adapter's own folder. `adapterInfo` lists the same `host` and `paths(home)` for each adapter, with `state` and `sessions` as booleans; it is also exported from `whohosts` and carries none of the queries, so a browser bundle can use it.
 
 An adapter may also have `state`, which reads what only the host's files tell. You pass the readers, so whohosts has no sqlite library: `state.threads(query)` returns `{ path, title, deletedAt, archivedAt }[]` and `state.projectRoots(query)` returns absolute project folders, where `query(sql)` runs one statement on a read-only snapshot of `stateDb` and returns its rows as objects; `state.versions(read)` returns `{ active?, keep }`, where `read(file)` returns the text of a file under `paths(home).home` (or `undefined`) and `keep` lists the versions an update in flight still needs. `threads` throws on a database it doesn't know; catch that and carry on without it.
 
@@ -75,7 +75,7 @@ t3code.resources?.oomScoreAdj; // 800
 
 ## Add an adapter
 
-An adapter is a host that is not one of the agents. Put it in `src/<name>/`, export an `Adapter`: a `Host` made with `defineHost` (role `wrapper` for an app or terminal manager) and `paths(home)`. Add one line to the list in `src/adapters.ts` and its host row to `allHosts` in `src/index.ts`. Nothing else in `src` may name it: a test fails if it does.
+An adapter is a host that is not one of the agents. Put it in `src/<name>/`, export an `Adapter`: a `Host` made with `defineHost` (role `wrapper` for an app or terminal manager) and `paths(home)`. Add one line to the list in `src/adapters.ts`, its host row to `allHosts` and its entry to `adapterInfo` in `src/index.ts`. Nothing else in `src` may name it: a test fails if it does.
 
 ## License
 

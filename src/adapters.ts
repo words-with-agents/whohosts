@@ -108,4 +108,4 @@ export interface Adapter {
 
 export const adapters: readonly Adapter[] = [t3codeAdapter];
 
-export { allHosts } from "./index.ts";
+export { adapterInfo, allHosts } from "./index.ts";

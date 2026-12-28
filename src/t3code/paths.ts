@@ -1,3 +1,5 @@
+import type { HostPaths } from "../host.ts";
+
 /** The folders and files T3 Code keeps under a home folder. */
 export interface T3Paths {
   /** `~/.t3`. */
@@ -29,5 +31,19 @@ export function t3Paths(home: string): T3Paths {
     scratch: `${root}/scratch`,
     runtimeVersions: `${root}/runtime/versions`,
     antigravityAcp: `${root}/tools/antigravity-acp`,
+  };
+}
+
+/** T3 Code's folders in the shape every adapter gives. */
+export function t3HostPaths(home: string): HostPaths {
+  const paths = t3Paths(home);
+  return {
+    home: paths.root,
+    worktrees: paths.worktrees,
+    scratch: paths.scratch,
+    stateDb: paths.state,
+    legacyStateDb: paths.legacyState,
+    runtimeVersions: paths.runtimeVersions,
+    tools: { "antigravity-acp": paths.antigravityAcp },
   };
 }
