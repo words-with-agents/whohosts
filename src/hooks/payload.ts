@@ -1,5 +1,5 @@
 import { normalizeHostId } from "../host.ts";
-import { HOOK_AGENTS, type HookFormatId } from "./formats.ts";
+import { HOOK_AGENTS, hookFormats, type HookFormatId } from "./formats.ts";
 
 export type HookEventKind = "session-start" | "post-edit" | "stop" | "other";
 
@@ -38,15 +38,7 @@ export function hookHostOf(host: string): HookFormatId {
   return known;
 }
 
-const cursorEvents = new Set([
-  "sessionStart",
-  "sessionEnd",
-  "afterFileEdit",
-  "stop",
-  "preToolUse",
-  "postToolUse",
-  "beforeSubmitPrompt",
-]);
+const cursorEvents = new Set(hookFormats.cursor.events);
 const geminiEvents = new Set([
   "BeforeTool",
   "AfterTool",
@@ -58,31 +50,29 @@ const geminiEvents = new Set([
 ]);
 
 /**
- * Hosts share event names, so the shape decides: Cursor names events in camelCase, Grok adds camelCase
- * fields beside the Claude ones, Gemini has its own tool events, and Codex sends `turn_id` or a null
- * `transcript_path` where Claude Code sends a path.
+ * Hosts share event names, so look at the envelope. Cursor has camelCase events, Grok adds camelCase
+ * fields, and Codex or Claude Code can both send a model on SessionStart.
  */
 export function detectHookHost(payload: Record<string, unknown>): HookFormatId {
   const name = str(payload, "hook_event_name") ?? str(payload, "hookEventName") ?? "";
-  if (cursorEvents.has(name) || "conversation_id" in payload) return "cursor";
+  if (cursorEvents.has(name) || "cursor_version" in payload || "conversation_id" in payload)
+    return "cursor";
   if ("sessionId" in payload || "hookEventName" in payload) return "grok";
   if (geminiEvents.has(name)) return "gemini-cli";
-  // Both send a model on SessionStart. Claude Code files its transcript under projects/<folder>.
+  if ("prompt_id" in payload || "context_window" in payload) return "claude-code";
+  if (typeof payload.timestamp === "string") return "gemini-cli";
+  const transcript = str(payload, "transcript_path") ?? "";
   if (
-    name === "SessionStart" &&
-    /[/\\]projects[/\\][^/\\]+[/\\][^/\\]+\.jsonl$/.test(str(payload, "transcript_path") ?? "")
-  ) {
-    return "claude-code";
-  }
-  if (
-    "turn_id" in payload ||
     payload.transcript_path === null ||
-    typeof payload.model === "string" ||
-    str(payload, "tool_name") === "apply_patch"
+    str(payload, "tool_name") === "apply_patch" ||
+    /(?:^|[/\\])(?:sessions|archived_sessions)[/\\](?:[^/\\]+[/\\])*rollout-[^/\\]+\.jsonl$/.test(
+      transcript,
+    )
   ) {
     return "codex";
   }
-  if (typeof payload.timestamp === "string" && !("prompt_id" in payload)) return "gemini-cli";
+  if (/[/\\]projects[/\\][^/\\]+[/\\][^/\\]+\.jsonl$/.test(transcript)) return "claude-code";
+  if ("turn_id" in payload || typeof payload.model === "string") return "codex";
   return "claude-code";
 }
 
@@ -93,6 +83,7 @@ const claudeEditTools = new Set(["Write", "Edit", "MultiEdit"]);
 // Grok maps Claude's Edit, Write and MultiEdit to `search_replace`; the others are its other file tools.
 const grokEditTools = new Set([...claudeEditTools, "search_replace", "write_file", "edit_file"]);
 const geminiEditTools = new Set(["write_file", "replace"]);
+const cursorEditTools = new Set(["Write", "StrReplace"]);
 
 const parsers: Record<HookFormatId, (payload: Record<string, unknown>) => Parts> = {
   "claude-code": (payload) =>
@@ -119,8 +110,15 @@ const parsers: Record<HookFormatId, (payload: Record<string, unknown>) => Parts>
       input,
       ["file_path", "filePath", "path", "target_file"],
     );
+    const ended =
+      name === "Stop" && (payload.reason === "channel_closed" || payload.reason === "shutdown");
     return {
-      event: name === "PostToolUse" && files.length ? "post-edit" : kindOf(name, "Stop"),
+      event:
+        name === "PostToolUse" && files.length
+          ? "post-edit"
+          : ended
+            ? "other"
+            : kindOf(name, "Stop"),
       name,
       sessionId: str(payload, "sessionId") ?? str(payload, "session_id") ?? "",
       cwd: str(payload, "cwd") ?? str(payload, "workspaceRoot"),
@@ -132,23 +130,31 @@ const parsers: Record<HookFormatId, (payload: Record<string, unknown>) => Parts>
     const name = str(payload, "hook_event_name") ?? "";
     const roots = Array.isArray(payload.workspace_roots) ? payload.workspace_roots : [];
     const file = str(payload, "file_path");
+    const files =
+      name === "postToolUse" && isRecord(payload.tool_input)
+        ? editedFile(cursorEditTools, str(payload, "tool_name"), payload.tool_input, [
+            "path",
+            "file_path",
+          ])
+        : (name === "afterFileEdit" || name === "afterTabFileEdit") && file
+          ? [file]
+          : [];
     const loops = typeof payload.loop_count === "number" ? payload.loop_count : 0;
-    // A stop that is not `completed` (aborted, errored) must not be answered with a follow-up message.
+    // Cursor only acts on a follow-up when the stop completed.
     const stops =
       name === "stop" && (payload.status === undefined || payload.status === "completed");
     return {
-      event:
-        name === "afterFileEdit" && file
-          ? "post-edit"
-          : name === "sessionStart"
-            ? "session-start"
-            : stops
-              ? "stop"
-              : "other",
+      event: files.length
+        ? "post-edit"
+        : name === "sessionStart"
+          ? "session-start"
+          : stops
+            ? "stop"
+            : "other",
       name,
       sessionId: str(payload, "conversation_id") ?? str(payload, "session_id") ?? "",
-      cwd: typeof roots[0] === "string" ? roots[0] : undefined,
-      files: name === "afterFileEdit" && file ? [file] : [],
+      cwd: str(payload, "cwd") || (typeof roots[0] === "string" ? roots[0] : undefined),
+      files,
       stopHookActive: loops > 0,
     };
   },
