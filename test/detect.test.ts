@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { allHosts, detectHost, getHost, hosts, normalizeHostId } from "../src/index.ts";
+import { allHosts, defineHost, detectHost, getHost, hosts, normalizeHostId } from "../src/index.ts";
 import { adapters, allHosts as adapterAllHosts } from "../src/adapters.ts";
 
 const agent = (env: Record<string, string>, weak = true) =>
@@ -76,6 +76,34 @@ describe("detectHost on real envs", () => {
 });
 
 describe("detection order", () => {
+  it.each([1, 100])(
+    "checks repeated hosts once across %i copies while keeping distinct rows with the same id",
+    (copies) => {
+      const miss = defineHost({ id: "agent", name: "First", strong: ["STRONG"], weak: ["WEAK"] });
+      const hit = defineHost({ id: "agent", name: "Second", weak: ["MATCH"] });
+      const wrapper = defineHost({ id: "app", name: "App", role: "wrapper", strong: ["APP"] });
+      const reads: string[] = [];
+      const env = {
+        get STRONG() {
+          reads.push("strong");
+          return undefined;
+        },
+        get WEAK() {
+          reads.push("weak");
+          return undefined;
+        },
+        MATCH: "1",
+        APP: "1",
+      };
+      const result = detectHost(env, {
+        hosts: [miss, wrapper, ...Array.from({ length: copies }, () => miss), hit],
+      });
+      expect(result.agent?.host).toBe(hit);
+      expect(result.wrapper?.host).toBe(wrapper);
+      expect(reads).toEqual(["strong", "weak"]);
+    },
+  );
+
   it("lets a strong marker beat a weak one, whatever the row order", () => {
     expect(agent({ GROK_SESSION_ID: "g", CODEX_CI: "1" })?.host.id).toBe("codex");
   });
