@@ -29,6 +29,90 @@ describe("hook payloads", () => {
     ).toBe("codex");
   });
 
+  it.each([{ prompt_id: "p1" }, { context_window: { context_window_size: 200000 } }])(
+    "recognizes the Claude-specific metadata %o without a transcript path",
+    (metadata) => {
+      expect(
+        detectHookHost({ hook_event_name: "PreToolUse", model: "fixture-model", ...metadata }),
+      ).toBe("claude-code");
+    },
+  );
+
+  it("recognizes Cursor workspace events without a conversation id", () => {
+    expect(
+      detectHookHost({
+        hook_event_name: "workspaceOpen",
+        cursor_version: "2026.11.22-e9042b2",
+        workspace_roots: ["/fixture"],
+      }),
+    ).toBe("cursor");
+  });
+
+  it("reads a Cursor Tab edit outside an agent conversation", () => {
+    expect(
+      readHookPayload({
+        hook_event_name: "afterTabFileEdit",
+        cursor_version: "2026.11.22-e9042b2",
+        workspace_roots: ["/fixture"],
+        file_path: "/fixture/sample.ts",
+      }),
+    ).toMatchObject({
+      host: "cursor",
+      event: "post-edit",
+      files: ["/fixture/sample.ts"],
+    });
+  });
+
+  it("reads files from generic Cursor edit results", () => {
+    expect(
+      readHookPayload({
+        hook_event_name: "postToolUse",
+        tool_name: "Write",
+        tool_input: { path: "sample.ts", content: "sample" },
+      }),
+    ).toMatchObject({ event: "post-edit", files: ["sample.ts"] });
+  });
+
+  it("uses the Cursor workspace folder when an event has an empty cwd", () => {
+    expect(
+      readHookPayload({
+        hook_event_name: "beforeShellExecution",
+        cwd: "",
+        workspace_roots: ["/workspace"],
+      }),
+    ).toMatchObject({ cwd: "/workspace" });
+  });
+
+  it("recognizes a Claude MessageDisplay with a turn ID and no prompt ID", () => {
+    expect(
+      detectHookHost({
+        hook_event_name: "MessageDisplay",
+        turn_id: "turn-1",
+        transcript_path: "/custom/projects/workspace/transcript.jsonl",
+      }),
+    ).toBe("claude-code");
+  });
+
+  it.each([
+    ["claude-code", "C:\\alternate home\\projects\\workspace\\transcript.jsonl"],
+    ["claude-code", "/alternate/home/projects/workspace/transcript.jsonl"],
+    ["codex", "C:\\alternate home\\sessions\\2026\\12\\30\\rollout-s.jsonl"],
+    ["codex", "/alternate/home/archived_sessions/rollout-s.jsonl"],
+    ["codex", "/alternate/sessions/projects/home/rollout-s.jsonl"],
+  ])("recognizes %s transcripts under custom homes at %s", (host, transcript_path) => {
+    const model = host === "claude-code" ? "claude-opus-5" : undefined;
+    expect(detectHookHost({ hook_event_name: "SessionEnd", transcript_path, model })).toBe(host);
+  });
+
+  it.each(["channel_closed", "shutdown"])(
+    "treats a Grok Stop during %s as observation",
+    (reason) => {
+      expect(readHookPayload({ hookEventName: "Stop", sessionId: "s", reason }).event).toBe(
+        "other",
+      );
+    },
+  );
+
   it("reads Claude Code's edit", () => {
     expect(
       readHookPayload({
