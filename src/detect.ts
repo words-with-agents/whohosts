@@ -90,6 +90,18 @@ function markerHit(env: Env, list: readonly Host[], tier: "strong" | "weak"): De
   return undefined;
 }
 
+function splitHosts(list: readonly Host[]) {
+  const agents: Host[] = [];
+  const wrappers: Host[] = [];
+  // Small registries are cheaper to scan directly. Keep larger inventories linear.
+  const large = list.length > 32;
+  for (const host of large ? new Set(list) : list) {
+    const group = host.role === "agent" ? agents : wrappers;
+    if (large || !group.includes(host)) group.push(host);
+  }
+  return { agents, wrappers };
+}
+
 /**
  * Which agent runs the command, and which wrapper started it. An agent comes from `AI_AGENT` when
  * it is set, which opts out when falsy; else from a strong marker, then a weak one when
@@ -97,9 +109,9 @@ function markerHit(env: Env, list: readonly Host[], tier: "strong" | "weak"): De
  * markers, since it is no reason to doubt an agent. Reads only `env`.
  */
 export function detectHost(env: Env, options: DetectOptions = {}): Detection {
-  const list = options.hosts ?? hosts;
-  const agents = list.filter((host) => host.role === "agent");
-  const wrappers = list.filter((host) => host.role === "wrapper");
+  const { agents, wrappers } = options.hosts
+    ? splitHosts(options.hosts)
+    : { agents: hosts, wrappers: [] };
   const wrapper = markerHit(env, wrappers, "strong") ?? markerHit(env, wrappers, "weak");
 
   const result = (agent: Detected | undefined): Detection => ({
