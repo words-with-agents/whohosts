@@ -2875,4 +2875,56 @@ describe("t3code session queries", () => {
       db.close();
     }
   });
+
+  it("counts compactions from T3's partial turn item index, with the same rows as without it", () => {
+    const run = (indexed: boolean) => {
+      const db = createStateDb();
+      try {
+        db.exec(`
+          ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN ordinal INTEGER;
+          ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN run_id TEXT;
+          INSERT INTO orchestration_v2_projection_threads VALUES
+            ('t-gem', NULL, 'gemini', 'Gemini', '2026-03-05T01:00:00Z', '2026-03-05T02:00:00Z', '{}');
+          INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pth-gem', 't-gem', 'gemini', '{}');
+          INSERT INTO orchestration_v2_projection_provider_turns VALUES
+            ('turn-gem', 't-gem', 'pth-gem', NULL, '2026-03-05T01:10:00Z', '2026-03-05T01:11:00Z', 'completed', '{}');
+          INSERT INTO orchestration_v2_projection_turn_items (thread_id, provider_thread_id, type, payload_json) VALUES
+            ('t-gem', 'pth-gem', 'compaction', '{}'), ('t-gem', 'pth-gem', 'compaction', '{}'),
+            ('t-gem', 'pth-gem', 'reasoning', '{}'), ('t-gem', 'pth-gem', 'assistant_message', '{}');
+        `);
+        // T3's own definition of the index.
+        if (indexed)
+          db.exec(`CREATE INDEX orchestration_v2_projection_turn_items_conversation_idx
+            ON orchestration_v2_projection_turn_items(thread_id, ordinal, type, run_id)
+            WHERE type NOT IN (
+              'command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool'
+            )`);
+        const since = "2026-03-05T00:00:00Z";
+        return (
+          [
+            [sessions.queries.usage, { $since: since, $native: "[]", $scanCache: "[]" }],
+            [usageBaseQuery, { $since: since, $native: "[]", $hasCache: 0 }],
+          ] as const
+        ).map(([sql, params]) => ({
+          rows: db.prepare(sql).all(params),
+          plan: db
+            .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+            .all(params)
+            .map((row) => row.detail),
+        }));
+      } finally {
+        db.close();
+      }
+    };
+    const withIndex = run(true);
+    const without = run(false);
+    withIndex.forEach(({ rows, plan }, index) => {
+      expect(plan).toContain(
+        "SCAN ti USING INDEX orchestration_v2_projection_turn_items_conversation_idx",
+      );
+      expect(rows).toEqual(without[index]!.rows);
+      expect(rows.find((row) => row.kind === "thread")).toMatchObject({ compactions: 2 });
+    });
+  });
 });

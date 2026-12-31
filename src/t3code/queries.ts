@@ -68,6 +68,8 @@ parent_claude AS MATERIALIZED (SELECT thread_id, native_id FROM (
 compactions_by_pth AS MATERIALIZED (SELECT ti.thread_id, ti.provider_thread_id, count(*) AS n
 FROM orchestration_v2_projection_turn_items ti
 WHERE ti.type = 'compaction'
+  -- Redundant: repeating T3's partial index condition lets SQLite scan that smaller index.
+  AND ti.type NOT IN ('command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool')
 GROUP BY ti.thread_id, ti.provider_thread_id),
 non_pi_compactions AS MATERIALIZED (SELECT cp.thread_id, sum(cp.n) AS n
 FROM compactions_by_pth cp
