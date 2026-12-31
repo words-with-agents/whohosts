@@ -623,12 +623,14 @@ const PR_FIELDS = [
 // per PR without materializing every PR payload into a second temp B-tree.
 const LINKS = `WITH links AS MATERIALIZED (SELECT thread, provider, model, origin, started,
   ${PR_FIELDS}
-FROM (SELECT t.thread_id AS thread, t.default_provider AS provider,
-  json_extract(t.payload_json, '$.modelSelection.model') AS model,
-  json_extract(t.payload_json, '$.historyOrigin') AS origin, t.created_at AS started,
+FROM (SELECT t.thread, t.provider, t.model, t.origin, t.started,
   CASE WHEN pr.type = 'object' THEN jsonb(pr.value) END AS pr_b
-FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') pr
-WHERE json_array_length(t.payload_json, '$.pullRequests') > 0
+FROM (SELECT thread_id AS thread, default_provider AS provider,
+  json_extract(payload_json, '$.modelSelection.model') AS model,
+  json_extract(payload_json, '$.historyOrigin') AS origin, created_at AS started,
+  jsonb_extract(payload_json, '$.pullRequests') AS prs
+  FROM orchestration_v2_projection_threads LIMIT -1 OFFSET 0) t, json_each(t.prs) pr
+WHERE typeof(t.prs) = 'blob' AND json_array_length(t.prs) > 0
 LIMIT -1 OFFSET 0)),
 first AS (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY linked) AS n FROM links),
 latest AS MATERIALIZED (SELECT *, row_number() OVER (PARTITION BY host, repo, number ORDER BY synced DESC) AS n FROM links),
@@ -659,7 +661,8 @@ FROM historical)`;
 /**
  * The pull requests the store counts, one row each. `github` is materialized so SQLite indexes it
  * once, rather than reading `$github` again for every pull request. GitHub's `createdAt` has whole
- * seconds, so it is compared with the thread's start by the second.
+ * seconds, so it is compared with the thread's start by the second. `runs_rel` keeps only what
+ * picks the linking run; `linking` then reads that one run's payload by primary key.
  */
 export const pullsQuery = `${LINKS},
 github AS MATERIALIZED (SELECT json_extract(value, '$.k') AS k, json_extract(value, '$.s') AS s,
@@ -677,7 +680,7 @@ LEFT JOIN github g ON f.host = 'github.com' AND g.k = f.repo || '#' || f.number
 WHERE ${OWN} AND f.linked >= $since
   AND (g.c IS NULL OR unixepoch(g.c) >= unixepoch(f.started))),
 pull_threads AS MATERIALIZED (SELECT DISTINCT thread FROM pull_candidates),
-runs_rel AS MATERIALIZED (SELECT r.run_id, r.thread_id, r.provider, r.ordinal, r.payload_json,
+runs_rel AS MATERIALIZED (SELECT r.run_id, r.thread_id, r.ordinal,
   julianday(json_extract(r.payload_json, '$.startedAt')) AS started_jd
 FROM pull_threads pt
 CROSS JOIN orchestration_v2_projection_runs r ON r.thread_id = pt.thread),
@@ -704,10 +707,11 @@ pi_refs_rel AS MATERIALIZED (
   FROM pi_threads_rel pth JOIN pi_turns_rel pt ON pt.provider_thread_id = pth.id
   WHERE coalesce(pt.native_id, pth.file) IS NOT NULL
 ),
-linking AS MATERIALIZED (SELECT p.*, r.run_id, r.payload_json AS run_payload,
+linking AS MATERIALIZED (SELECT p.*, r.run_id,
+  json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
   coalesce(r.provider, p.provider) AS instance,
   json_extract(r.payload_json, '$.providerThreadId') AS provider_thread
-FROM pulls p LEFT JOIN runs_rel r ON r.run_id = p.run),
+FROM pulls p LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = p.run),
 classified AS MATERIALIZED (SELECT l.*, CASE WHEN EXISTS (
   SELECT 1 FROM pth_rel pth
   WHERE pth.app = l.thread AND pth.provider = l.instance AND pth.driver = 'pi'
@@ -717,7 +721,7 @@ pi_attempts_rel AS MATERIALIZED (SELECT a.attempt_id, a.run_id
 FROM (SELECT DISTINCT run_id FROM classified WHERE harness_provider = 'pi' AND run_id IS NOT NULL) pr
 CROSS JOIN orchestration_v2_projection_run_attempts a ON a.run_id = pr.run_id)
 SELECT p.harness_provider AS provider,
-  CASE WHEN p.run_id IS NOT NULL THEN json_extract(p.run_payload, '$.modelSelection.model')
+  CASE WHEN p.run_id IS NOT NULL THEN p.run_model
     WHEN p.origin IS NOT NULL THEN (SELECT json_extract(e.payload_json, '$.modelSelection.model')
       FROM orchestration_events e WHERE e.aggregate_kind = 'thread' AND e.stream_id = p.thread
         AND e.event_type = 'thread.created' ORDER BY e.sequence LIMIT 1)
