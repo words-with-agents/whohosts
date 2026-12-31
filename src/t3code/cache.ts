@@ -10,8 +10,10 @@
 //    reasoning, dedupeKey, reportedCostUsd, speed, rateModelIndex?, unresolvedServiceTierTurnId?,
 //    cacheCreation1h?, modelCalls?]
 //
-// T3 keeps the same record layout in v17 and v18 (v18 re-reads Grok's files only); any other
-// version throws, so that the store reading it is listed as unread rather than guessed at.
+// T3 keeps the same record layout from v17 to v22: each later version only makes T3 read some
+// provider's files again (v18 and v21 Grok's, v19 Claude's), and root fields it adds next to these,
+// such as `sources` and `coveredSince`, are skipped. Any other version throws, so that the store
+// reading it is listed as unread rather than guessed at: v23 adds rows that point at another file.
 //
 // `reduceScanCache` keeps the files of one provider that no listed transcript file holds, and sums
 // their records per session, file kind, UTC day and model, with the seconds of work before each
@@ -268,7 +270,7 @@ export const openScanCache = (bytes: Uint8Array): OpenedScanCache => ({
 });
 
 /** The cache versions whose records this reads. */
-const VERSIONS: readonly unknown[] = [17, 18];
+const VERSIONS: readonly unknown[] = [17, 18, 19, 20, 21, 22];
 
 /**
  * The records of the files gone from this scan, each copy counted once: a keyed record merged into

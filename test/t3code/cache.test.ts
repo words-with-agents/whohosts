@@ -265,8 +265,33 @@ describe("reduceScanCache", () => {
     ).toEqual(reduce(18));
   });
 
+  it("reads versions 19 to 22 alike, past the root fields they add", () => {
+    const read = (version: number) =>
+      reduceScanCache(
+        openScanCache(
+          bytesOf(
+            JSON.stringify({
+              files,
+              sources: {
+                "claude\u0000/home/me/.claude/projects": { dir: "/home/me", volumeId: "v" },
+              },
+              coveredSince: { "claude\u0000/home/me/.claude/projects": 1_763_000_000_000 },
+              version,
+              grokTurnFallback: true,
+              piCacheWrite1h: true,
+              models: ["claude-x"],
+              sessions: ["s"],
+            }),
+          ),
+        ),
+        { provider: "claude", file: claudeCacheFile, gap, native: new Set(), hours: true },
+      );
+    for (const version of [19, 20, 21, 22]) expect(read(version)).toEqual(reduce(18));
+  });
+
   it("throws on another version", () => {
-    expect(() => reduce(19)).toThrow();
+    expect(() => reduce(16)).toThrow();
+    expect(() => reduce(23)).toThrow();
     expect(() => reduce("17")).toThrow();
   });
 
