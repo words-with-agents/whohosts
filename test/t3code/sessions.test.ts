@@ -884,6 +884,63 @@ describe("t3code session queries", () => {
         1,
         JSON.stringify({ modelSelection: { model: "event-model" } }),
       );
+
+      // Linking run: the latest valid startedAt at or before the link, ties broken by ordinal
+      const linked = (number: number) =>
+        JSON.stringify({
+          modelSelection: { model: "thread-model" },
+          pullRequests: [
+            {
+              host: "github.com",
+              repository: "org/repo",
+              number,
+              source: "agent",
+              linkedAt: "2026-03-01T08:45:00Z",
+              snapshot: { state: "open", author: { login: "maxi" } },
+            },
+          ],
+        });
+      insT.run(
+        "t-tie",
+        "p1",
+        "codex",
+        "Tie",
+        "2026-03-01T08:40:00Z",
+        "2026-03-01T09:00:00Z",
+        linked(52),
+      );
+      for (const [ordinal, startedAt] of [
+        [1, "2026-03-01T08:41:00Z"],
+        [2, "2026-03-01T08:41:00Z"],
+        [3, undefined],
+        [4, "not a date"],
+        [5, "2026-03-01T08:50:00Z"],
+      ] as const) {
+        insRun.run(
+          `run-tie-${ordinal}`,
+          "t-tie",
+          "codex",
+          ordinal,
+          JSON.stringify({ startedAt, modelSelection: { model: `tie-${ordinal}` } }),
+        );
+      }
+      // Every run started after the link: no linking run, and no thread-model fallback either
+      insT.run(
+        "t-late",
+        "p1",
+        "codex",
+        "Late",
+        "2026-03-01T08:40:00Z",
+        "2026-03-01T09:00:00Z",
+        linked(53),
+      );
+      insRun.run(
+        "run-late",
+        "t-late",
+        "codex",
+        1,
+        JSON.stringify({ startedAt: "2026-03-01T08:50:00Z", modelSelection: { model: "late" } }),
+      );
       return db;
     };
 
@@ -927,6 +984,8 @@ describe("t3code session queries", () => {
         expect.arrayContaining([
           expect.objectContaining({ provider: "pi", model: "pi-m", native: "/pi/from-turn.jsonl" }),
           expect.objectContaining({ provider: "gemini", model: "event-model", native: "t-mig" }),
+          expect.objectContaining({ provider: "codex", model: "tie-2", native: null }),
+          expect.objectContaining({ provider: "codex", model: null, native: null }),
         ]),
       );
 
