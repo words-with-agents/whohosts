@@ -357,6 +357,51 @@ describe("reduceScanCache", () => {
     });
   });
 
+  it("counts a key once however its escapes are spelled, on the fast path", () => {
+    const at = Date.UTC(2026, 10, 21, 9);
+    const row = (offset: number, u: number, key: string) =>
+      `[${at + offset},0,0,${u},0,0,0,0,"${key}",0,0]`;
+    const file = (name: string, rows: string[]) =>
+      `"/home/me/.claude/projects/-app/${name}.jsonl":{"p":"claude","r":[${rows.join(",")}],"t":[]}`;
+    // Compact tuples, so only the `\u` keys leave the fast path. Each key's `u` is its own bit.
+    const compact = `{"version":18,"models":["claude-x"],"sessions":["s"],"files":{${[
+      file("gone-a", [
+        row(0, 1, String.raw`a\/b`),
+        row(1000, 2, String.raw`q\"x`),
+        row(2000, 4, String.raw`c\/d`),
+        row(3000, 8, "e/f"),
+        row(4000, 16, String.raw`g\/h`),
+        row(5000, 32, String.raw`i\/j`),
+        row(6000, 64, String.raw`k\\l`),
+        row(7000, 128, String.raw`k\/l`),
+        row(8000, 256, String.raw`m\tn`),
+      ]),
+      file("gone-b", [
+        row(10_000, 1024, "a/b"),
+        row(11_000, 2, String.raw`q\"x`),
+        row(12_000, 2048, String.raw`g\u002fh`),
+        row(13_000, 3, "g/h"),
+      ]),
+      file("listed", [
+        row(20_000, 1, "c/d"),
+        row(21_000, 1, String.raw`e\/f`),
+        row(22_000, 1, String.raw`\u0069/j`),
+        row(23_000, 1, String.raw`m\u0009n`),
+      ]),
+    ].join(",")}}}`;
+    const opts = { provider: "claude", file: claudeCacheFile, gap, native: new Set(["listed"]) };
+    const rows = reduceScanCache(openScanCache(bytesOf(compact)), opts);
+    // Pretty-printed, every tuple goes through `JSON.parse`.
+    const pretty = JSON.stringify(JSON.parse(compact), null, 2);
+    expect(rows).toEqual(reduceScanCache(openScanCache(bytesOf(pretty)), opts));
+    // Kept: `a/b` and `g/h` at their highest copy, `q"x` once, `k\l` and `k/l` apart. The listed
+    // file drops `c/d`, `e/f`, `i/j` and the tab key.
+    expect(rows.find((found) => found.model === "claude-x")).toMatchObject({
+      u: 1024 + 2 + 2048 + 64 + 128,
+      n: 5,
+    });
+  });
+
   it("deduplicates unkeyed copied Codex threads identically on compact and pretty JSON", () => {
     const at = Date.UTC(2026, 10, 21, 9);
     const codexFile = (path: string) => {

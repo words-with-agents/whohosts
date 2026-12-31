@@ -23,7 +23,6 @@
 // also holds counts there, so its copies here are dropped. The rows hold session ids and the
 // project folder's name, so they are bound into a store's query and never reach a Fact.
 import {
-  decodeUtf8Slice,
   eachKeySpan,
   ESCAPED_HASH,
   forEachRecord,
@@ -185,7 +184,7 @@ class RecordStore {
   model: Int32Array;
   /** 30-bit FNV-1a hash of the dedupe key, or -1 when unkeyed. */
   kh: Int32Array;
-  /** Byte span `[ks, ke)` in `bytes` for unescaped fast-path keys, or -1 for fallback keys. */
+  /** Byte span `[ks, ke)` in `bytes` for fast-path keys, as written, or -1 for fallback keys. */
   ks: Int32Array;
   ke: Int32Array;
   file: Int32Array;
@@ -233,7 +232,7 @@ class RecordStore {
   keyStringOf(bytes: Uint8Array, idx: number): string {
     let key = this.fallbackKeys.get(idx);
     if (key === undefined) {
-      key = decodeUtf8Slice(bytes, this.ks[idx]!, this.ke[idx]!);
+      key = stringAt(bytes, this.ks[idx]! - 1, this.ke[idx]!);
       this.fallbackKeys.set(idx, key);
     }
     return key;
@@ -376,10 +375,10 @@ const countOnce = (
         const existing = heldItems[entry - 1]!;
         if (colKh[existing] === hash) {
           const eks = colKs[existing]!;
+          // Equal bytes are one key; unequal ones may still spell the same key with other escapes.
           const match =
-            ks >= 0 && eks >= 0
-              ? bytesEqual(bytes, eks, colKe[existing]!, ks, ke)
-              : store.keyStringOf(bytes, existing) === store.keyStringOf(bytes, idx);
+            (ks >= 0 && eks >= 0 && bytesEqual(bytes, eks, colKe[existing]!, ks, ke)) ||
+            store.keyStringOf(bytes, existing) === store.keyStringOf(bytes, idx);
           if (match) {
             if (colU[idx]! > colU[existing]!) colU[existing] = colU[idx]!;
             if (colC[idx]! > colC[existing]!) colC[existing] = colC[idx]!;
@@ -426,7 +425,7 @@ const dropListedKeys = (
       slot = (slot + 1) & mask;
     }
   };
-  const dropSpan = (hash: number, openQuote: number, closeQuote: number, escaped: boolean) => {
+  const dropSpan = (hash: number, openQuote: number, closeQuote: number) => {
     if (hash === ESCAPED_HASH) {
       const decoded = stringAt(bytes, openQuote, closeQuote);
       deleteString(keyHash(decoded), decoded);
@@ -442,10 +441,9 @@ const dropListedKeys = (
       if (existing >= 0 && colKh[existing] === hash) {
         const eks = colKs[existing]!;
         const match =
-          !escaped && eks >= 0
-            ? bytesEqual(bytes, eks, colKe[existing]!, start, closeQuote)
-            : (decoded ??= stringAt(bytes, openQuote, closeQuote)) ===
-              store.keyStringOf(bytes, existing);
+          (eks >= 0 && bytesEqual(bytes, eks, colKe[existing]!, start, closeQuote)) ||
+          (decoded ??= stringAt(bytes, openQuote, closeQuote)) ===
+            store.keyStringOf(bytes, existing);
         if (match) {
           heldItems[entry - 1] = -1;
           alive -= 1;

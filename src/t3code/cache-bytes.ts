@@ -2,9 +2,9 @@
 // cache is about 100 MB, and `JSON.parse` of it whole holds several times that as objects. One pass
 // over the bytes finds where each `files` entry's provider and record arrays sit, validates the
 // JSON grammar of skipped values without allocating them, and parses the root's small members.
-// A reader then decodes only the gone files' records directly from bytes (keeping unescaped dedupe
-// keys as `(hash, start, end)` spans without decoding strings, falling back per tuple to
-// `JSON.parse` on non-compact tokens) and scans listed files' keys lazily only when needed.
+// A reader then decodes only the gone files' records directly from bytes (keeping dedupe keys as
+// `(hash, start, end)` spans without decoding strings, falling back per tuple to `JSON.parse` on
+// a `\u` escape or non-compact tokens) and scans listed files' keys lazily only when needed.
 
 /** An array of records: where it sits in the bytes. */
 export interface Records {
@@ -33,8 +33,9 @@ export interface CacheIndex {
 
 /**
  * Fast-path visitor for one compact record tuple decoded directly from bytes.
- * When `kh >= 0`, the unescaped dedupe key is `bytes[ks..ke)` with 30-bit FNV-1a hash `kh`;
- * when `kh === -1`, the record has no dedupe key (`null`).
+ * When `kh >= 0`, the dedupe key is the JSON string between the quotes at `ks - 1` and `ke`, which
+ * may hold one-letter escapes, and `kh` is the 30-bit FNV-1a hash of the key it decodes to; when
+ * `kh === -1`, the record has no dedupe key (`null`).
  */
 export type RecordVisitor = (
   at: number,
@@ -52,12 +53,7 @@ export type RecordVisitor = (
 ) => void;
 
 /** Visitor for raw key spans scanned lazily from a listed file's records. */
-export type KeySpanVisitor = (
-  hash: number,
-  openQuote: number,
-  closeQuote: number,
-  escaped: boolean,
-) => void;
+export type KeySpanVisitor = (hash: number, openQuote: number, closeQuote: number) => void;
 
 const QUOTE = 0x22;
 const BACKSLASH = 0x5c;
@@ -148,10 +144,6 @@ export const stringAt = (bytes: Uint8Array, at: number, close: number): string =
   return decoder.decode(bytes.subarray(at + 1, close));
 };
 
-/** Decodes an unescaped UTF-8 slice `bytes[start..end)`. */
-export const decodeUtf8Slice = (bytes: Uint8Array, start: number, end: number): string =>
-  start === end ? "" : decoder.decode(bytes.subarray(start, end));
-
 // FNV-1a over a key's UTF-8 bytes, kept to 30 bits: a small integer a Set holds without boxing.
 const FNV_OFFSET = 0x811c9dc5 | 0;
 const FNV_PRIME = 0x01000193;
@@ -191,11 +183,10 @@ export const keyHash = (key: string) => {
 };
 
 let keyClose = 0;
-let keyEscaped = false;
 
 /**
- * Hashes the JSON string opening at `at` over its UTF-8 bytes and records its closing quote in
- * `keyClose` and whether any escape was seen in `keyEscaped`; returns `ESCAPED_HASH` for `\u`.
+ * Hashes the JSON string opening at `at` over the UTF-8 bytes of the key it decodes to and records
+ * its closing quote in `keyClose`; returns `ESCAPED_HASH` for `\u`.
  */
 const hashKeyString = (bytes: Uint8Array, at: number): number => {
   let hash = FNV_OFFSET;
@@ -208,7 +199,6 @@ const hashKeyString = (bytes: Uint8Array, at: number): number => {
     }
     if (code === QUOTE) {
       keyClose = close;
-      keyEscaped = false;
       return hash & HASH_MASK;
     }
     if (code === BACKSLASH) return hashEscapedKey(bytes, at, close, hash);
@@ -220,7 +210,6 @@ const hashKeyString = (bytes: Uint8Array, at: number): number => {
 
 const hashEscapedKey = (bytes: Uint8Array, at: number, close: number, hash: number): number => {
   const len = bytes.length;
-  keyEscaped = true;
   for (; close < len; close += 1) {
     let code = bytes[close]!;
     if (code === QUOTE) {
@@ -651,7 +640,7 @@ const scanTupleKeySpan = (bytes: Uint8Array, at: number, visit: KeySpanVisitor):
     if (field === KEY_INDEX) {
       if (code === QUOTE) {
         const hash = hashKeyString(bytes, at);
-        visit(hash, at, keyClose, keyEscaped);
+        visit(hash, at, keyClose);
         return skipRestOfTuple(bytes, keyClose + 1);
       }
       return skipRestOfTuple(bytes, at);
@@ -772,8 +761,9 @@ export const eachKey = (
   });
 };
 
-// Fast-path byte decoder for compact record tuples: falls back per tuple to `JSON.parse` on any
-// escaped string, scientific notation, negative/fractional counter, whitespace, or unexpected token.
+// Fast-path byte decoder for compact record tuples: falls back per tuple to `JSON.parse` on a key
+// with a `\u` escape, any other escaped string, scientific notation, negative/fractional counter,
+// whitespace, or unexpected token.
 // Scratch buffer holds parsed numeric fields [at, modelIndex, u, c, w, o, r, w1h, n].
 const FAST_TUPLE = new Float64Array(9);
 
@@ -890,7 +880,7 @@ const decodeFastTuple = (bytes: Uint8Array, elemStart: number, visit: RecordVisi
     if (bytes[p] === CLOSE_ARRAY) return p + 1;
   }
 
-  // Field 8: key (`null` or unescaped string hashed in-place)
+  // Field 8: key (`null` or a string hashed in-place, decoding its one-letter escapes)
   p += 1;
   let kh = -1;
   let ks = -1;
@@ -907,7 +897,13 @@ const decodeFastTuple = (bytes: Uint8Array, elemStart: number, visit: RecordVisi
         continue;
       }
       if (b === QUOTE) break;
-      if (b === BACKSLASH || b < 0x20) return -1;
+      if (b === BACKSLASH) {
+        hash = hashEscapedKey(bytes, ks - 1, p, hash);
+        if (hash === ESCAPED_HASH) return -1;
+        p = keyClose;
+        break;
+      }
+      if (b < 0x20) return -1;
       hash = Math.imul(hash ^ b, FNV_PRIME);
       p += 1;
     }
@@ -949,8 +945,8 @@ const decodeFastTuple = (bytes: Uint8Array, elemStart: number, visit: RecordVisi
 
 /**
  * Decodes each tuple in `records` directly from `bytes`, falling back per tuple to `JSON.parse`
- * via `onFallback` whenever a tuple contains escapes, scientific notation, whitespace, or other
- * non-compact tokens.
+ * via `onFallback` whenever a tuple contains a key with a `\u` escape, another escaped string,
+ * scientific notation, whitespace, or other non-compact tokens.
  */
 export const forEachRecord = (
   bytes: Uint8Array,
