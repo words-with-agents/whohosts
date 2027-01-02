@@ -120,14 +120,14 @@ export const hosts: readonly Host[] = [
     strong: ["GEMINI_CLI"],
     verified: false,
   }),
-  // Detection env is not known: the id is the `skills` CLI's and the paths table's.
   defineHost({
     id: "antigravity-cli",
     name: "Antigravity CLI",
     aliases: ["antigravity"],
     prefix: ["antigravity"],
+    strong: ["ANTIGRAVITY_AGENT"],
+    env: { session: "ANTIGRAVITY_CONVERSATION_ID", version: "ANTIGRAVITY_LS_VERSION" },
     envPrefixes: ["ANTIGRAVITY_", "AGY_"],
-    verified: false,
   }),
   defineHost({
     id: "cline",
