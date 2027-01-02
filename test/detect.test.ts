@@ -35,6 +35,14 @@ describe("detectHost on real envs", () => {
     ["codex", { CODEX_THREAD_ID: "t1", CODEX_VERSION: "0.172.0" }],
     ["codex", { CODEX_CI: "1" }],
     ["gemini-cli", { GEMINI_CLI: "1" }],
+    [
+      "antigravity-cli",
+      {
+        ANTIGRAVITY_AGENT: "1",
+        ANTIGRAVITY_CONVERSATION_ID: "conv-1",
+        ANTIGRAVITY_LS_VERSION: "cli-1.6.4",
+      },
+    ],
     ["cline", { CLINE_ACTIVE: "true" }],
     ["opencode", { OPENCODE: "1", AGENT: "1" }],
     ["cursor", { CURSOR_AGENT: "1" }],
@@ -68,6 +76,18 @@ describe("detectHost on real envs", () => {
     });
     expect(found).toMatchObject({ sessionId: "abc", effort: "max", marker: "CLAUDECODE" });
     expect(found).not.toHaveProperty("version");
+
+    const agy = agent({
+      ANTIGRAVITY_AGENT: "1",
+      ANTIGRAVITY_CONVERSATION_ID: "conv-42",
+      ANTIGRAVITY_LS_VERSION: "cli-1.6.4",
+    });
+    expect(agy).toMatchObject({
+      sessionId: "conv-42",
+      version: "cli-1.6.4",
+      marker: "ANTIGRAVITY_AGENT",
+    });
+    expect(agy?.host.verified).toBe(true);
   });
 
   it("needs the exact TERM_PROGRAM value for Kiro", () => {
